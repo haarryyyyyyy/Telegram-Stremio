@@ -9,7 +9,6 @@ from starlette.middleware.sessions import SessionMiddleware
 from Backend import __version__, db
 from Backend.fastapi import server
 from Backend.fastapi.main import app
-from Backend.fastapi.routes.api_routes import nightly_retry_skipped
 from Backend.helper import client_health, owner_alerts, server_load
 from Backend.helper.link_checker import DeadLinkChecker
 from Backend.helper.own_bots import reload_helpers, sweep_copies, warm_pools
@@ -81,7 +80,6 @@ async def start_services():
         loop.create_task(client_health.watchdog(multi_clients))  # reconnect bots stuck on a dead socket
         loop.create_task(server_load.sampler())    # live CPU / memory / network for the Admin page
         loop.create_task(owner_alerts.watch())     # tell OWNER_ID on Telegram when something breaks or recovers
-        loop.create_task(nightly_retry_skipped())  # 3 AM IST: retry skipped files, one per second
 
         LOGGER.info("Telegram-Stremio Started Successfully!")
         await idle()

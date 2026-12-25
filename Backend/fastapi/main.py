@@ -52,19 +52,16 @@ from Backend.fastapi.routes.api_routes import (
     get_db_stats_api,
     get_all_tokens_api,
     list_skipped_api,
-    retry_skipped_api,
-    ignore_skipped_api,
     delete_skipped_api,
-    retry_all_skipped_api,
-    remove_all_skipped_api,
-    ignore_all_skipped_api,
+    bulk_delete_skipped_api,
+    clear_skipped_api,
+    retry_skipped_api,
+    fix_skipped_api,
     session_logout_api,
     session_send_code_api,
     session_status_api,
     session_verify_code_api,
     session_verify_password_api,
-    delete_ignored_skipped_api,
-    import_skipped_api,
     get_auto_catalog_settings_api,
     get_catalog_order_api,
     update_catalog_order_api,
@@ -127,7 +124,6 @@ from Backend.fastapi.routes.cf_routes import router as cf_router
 from Backend.fastapi.routes.stremio_routes import router as stremio_router
 from Backend.fastapi.routes.template_routes import (
     admin_access_page,
-    admin_skipped_page,
     admin_dashboard_page,
     custom_catalogs_page,
     dashboard_page,
@@ -138,6 +134,7 @@ from Backend.fastapi.routes.template_routes import (
     media_management_page,
     settings_page,
     set_theme,
+    skipped_files_page,
     tools_page,
 )
 from Backend.fastapi.security.credentials import require_auth
@@ -415,22 +412,40 @@ async def clear_analytics(_: bool = Depends(require_auth)):
     return await clear_stream_analytics_api()
 
 #----- Access management
-#----- Skipped files
+#----- Skipped files (not indexed: no match, CAM/TS, bad name...)
 @app.get("/admin/skipped", response_class=HTMLResponse)
 async def admin_skipped(request: Request, _: bool = Depends(require_auth)):
-    return await admin_skipped_page(request, _)
+    return await skipped_files_page(request, _)
 
 @app.get("/api/admin/skipped")
-async def skipped_list(status: str = "pending", page: int = 1, _: bool = Depends(require_auth)):
-    return await list_skipped_api(status, page)
+async def skipped_list(
+    page: int = Query(1, ge=1, le=100000),
+    per_page: int = Query(50, ge=1, le=100),
+    reason: str = Query("", max_length=40),
+    q: str = Query("", max_length=200),
+    _: bool = Depends(require_auth),
+):
+    return await list_skipped_api(page=page, per_page=per_page, reason=reason, q=q)
 
-@app.post("/api/admin/skipped/import")
-async def skipped_import(_: bool = Depends(require_auth)):
-    return await import_skipped_api()
+@app.post("/api/admin/skipped/bulk-delete")
+async def skipped_bulk_delete(payload: dict | None = None, _: bool = Depends(require_auth)):
+    return await bulk_delete_skipped_api(payload)
 
-@app.post("/api/admin/skipped/delete-ignored")
-async def skipped_delete_ignored(_: bool = Depends(require_auth)):
-    return await delete_ignored_skipped_api()
+@app.delete("/api/admin/skipped")
+async def skipped_clear(_: bool = Depends(require_auth)):
+    return await clear_skipped_api()
+
+@app.delete("/api/admin/skipped/{entry_id}")
+async def skipped_delete(entry_id: str, _: bool = Depends(require_auth)):
+    return await delete_skipped_api(entry_id)
+
+@app.post("/api/admin/skipped/{entry_id}/retry")
+async def skipped_retry(entry_id: str, _: bool = Depends(require_auth)):
+    return await retry_skipped_api(entry_id)
+
+@app.post("/api/admin/skipped/{entry_id}/fix")
+async def skipped_fix(entry_id: str, payload: dict | None = None, _: bool = Depends(require_auth)):
+    return await fix_skipped_api(entry_id, payload)
 
 #----- Userbot login/logout (deletes messages older than 48 hours that bots cannot)
 @app.get("/api/admin/settings/session")
@@ -452,31 +467,6 @@ async def session_verify_password(payload: dict, _: bool = Depends(require_auth)
 @app.delete("/api/admin/settings/session")
 async def session_logout(_: bool = Depends(require_auth)):
     return await session_logout_api()
-
-
-@app.post("/api/admin/skipped/ignore-all")
-async def skipped_ignore_all(_: bool = Depends(require_auth)):
-    return await ignore_all_skipped_api()
-
-@app.post("/api/admin/skipped/remove-all")
-async def skipped_remove_all(_: bool = Depends(require_auth)):
-    return await remove_all_skipped_api()
-
-@app.post("/api/admin/skipped/retry-all")
-async def skipped_retry_all(_: bool = Depends(require_auth)):
-    return await retry_all_skipped_api()
-
-@app.post("/api/admin/skipped/{skipped_id}/retry")
-async def skipped_retry(skipped_id: str, payload: dict, _: bool = Depends(require_auth)):
-    return await retry_skipped_api(skipped_id, payload)
-
-@app.post("/api/admin/skipped/{skipped_id}/ignore")
-async def skipped_ignore(skipped_id: str, payload: dict, _: bool = Depends(require_auth)):
-    return await ignore_skipped_api(skipped_id, payload)
-
-@app.delete("/api/admin/skipped/{skipped_id}")
-async def skipped_delete(skipped_id: str, _: bool = Depends(require_auth)):
-    return await delete_skipped_api(skipped_id)
 
 
 @app.get("/admin/access", response_class=HTMLResponse)

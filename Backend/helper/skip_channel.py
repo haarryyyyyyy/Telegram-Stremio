@@ -89,8 +89,5 @@ async def route_to_skip_channel(client: Client, message: Message, reason: dict |
         try:
             from Backend.helper.task_manager import delete_message
             await delete_message(message.chat.id, message.id)
-            if copied is not None:  # the original is gone, so the dashboard must retry the copy
-                from Backend.helper.skipped_files import retarget_to_copy
-                await retarget_to_copy(message, copied)
         except Exception as e:
             LOGGER.warning(f"[SkipChannel] Could not delete original message {message.id}: {e}")
