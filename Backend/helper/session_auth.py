@@ -3,6 +3,7 @@
 The session string is stored encrypted in the tracking DB. USER_SESSION_STRING in config.env
 takes priority at boot. The Userbot only deletes Telegram messages the bots cannot (older than 48 hours).
 """
+import asyncio
 import secrets
 import time
 
@@ -38,6 +39,17 @@ async def _cleanup_pending() -> None:
 
 def _state():
     return db.dbs["tracking"]["state"]
+
+
+#----- Expired login clients are disconnected even if nobody starts another login
+def _schedule_cleanup() -> None:
+    async def _later():
+        await asyncio.sleep(_PENDING_TTL + 5)
+        await _cleanup_pending()
+    try:
+        asyncio.get_running_loop().create_task(_later())
+    except RuntimeError:
+        pass
 
 
 async def get_active_session_string() -> str:
@@ -90,12 +102,13 @@ async def start_login(phone: str) -> dict:
         raise ValueError(f"Too many attempts. Try again in {e.value} seconds.")
     login_id = secrets.token_hex(12)
     _PENDING[login_id] = {"client": client, "phone": phone, "hash": sent.phone_code_hash, "ts": time.time()}
+    _schedule_cleanup()
     return {"login_id": login_id}
 
 
 def _pending(login_id: str) -> dict:
     entry = _PENDING.get(login_id)
-    if not entry:
+    if not entry or time.time() - entry["ts"] > _PENDING_TTL:
         raise ValueError("Login expired. Start again.")
     return entry
 
@@ -124,7 +137,11 @@ async def submit_password(login_id: str, password: str) -> dict:
 
 
 async def _finalize(login_id: str) -> dict:
-    client = _PENDING.pop(login_id)["client"]
+    entry = _PENDING.pop(login_id, None)
+    #----- A parallel submit already finished this login
+    if not entry:
+        raise ValueError("Login session expired. Start again.")
+    client = entry["client"]
     me = await client.get_me()
     session_string = await client.export_session_string()
     await _drop(client)

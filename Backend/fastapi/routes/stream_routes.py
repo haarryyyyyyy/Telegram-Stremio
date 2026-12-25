@@ -4,11 +4,11 @@ import mimetypes
 import secrets
 import time
 from collections import deque
-from typing import Dict
+from contextvars import ContextVar
 from urllib.parse import quote, unquote
 
 from fastapi import APIRouter, Depends, HTTPException, Request
-from fastapi.responses import JSONResponse
+from fastapi.responses import JSONResponse, RedirectResponse
 from fastapi.responses import Response as PlainResponse
 from fastapi.responses import StreamingResponse
 
@@ -17,11 +17,14 @@ from Backend.fastapi.security.credentials import require_auth
 from Backend.fastapi.security.tokens import verify_token
 from Backend.helper.bounded import BoundedDict
 from Backend.helper.analytics import client_ip_from, record_stream_start
-from Backend.helper import chunk_cache, client_health
-from Backend.helper.custom_dl import ACTIVE_STREAMS, RECENT_STREAMS, ByteStreamer
-from Backend.helper.encrypt import decode_string
+from Backend.helper import chunk_cache, client_health, own_bots, thumb_cache
+from Backend.helper.cf_stream import cf_stream_url
+from Backend.helper.custom_dl import ACTIVE_STREAMS, RECENT_STREAMS, ByteStreamer, drop_streamer, get_streamer, range_plan
+from Backend.helper.custom_dl import _streamers as _streamer_by_client
+from Backend.helper.encrypt import decode_string, encode_string
 from Backend.helper.pyro import get_thumb_download_target
 from Backend.helper.settings_manager import SettingsManager
+from Backend.helper.stream_sig import library_chat_ids, norm_chat_id, unsigned_id_allowed, verify_stream_sig
 from Backend.helper.utils import track_usage
 from Backend.helper.virtual_dl import resolve_virtual_parts, virtual_stream_generator
 from Backend.helper.zip_stream import resolve_zip_entry
@@ -36,8 +39,8 @@ from Backend.pyrofork.bot import (
 
 router = APIRouter(tags=["Streaming"])
 
-_streamer_by_client: Dict = {}
 _rr_counter: int = 0
+_pool: ContextVar = ContextVar("pool", default=None)
 
 _title_cache = BoundedDict(2000)
 _TITLE_CACHE_TTL = 300
@@ -92,19 +95,24 @@ def part_math(start: int, end: int, chunk_size: int):
     return offset, start - offset, (end % chunk_size) + 1, end // chunk_size - offset // chunk_size + 1
 
 
+def _clients() -> dict:
+    return _pool.get() or multi_clients
+
+
 #----- Pick the least-loaded client, preferring the target DC, round-robin on ties
 def select_best_client(target_dc: int, exclude=()) -> int:
     global _rr_counter
+    clients = _clients()
 
     def _score(idx: int) -> int:
         return work_loads.get(idx, 0) + 3 * client_failures.get(idx, 0)
 
     if target_dc > 0:
-        matching = [idx for idx, dc in client_dc_map.items() if dc == target_dc and idx in multi_clients]
+        matching = [idx for idx, dc in client_dc_map.items() if dc == target_dc and idx in clients]
     else:
         matching = []
     if not matching:
-        matching = list(multi_clients.keys())
+        matching = list(clients.keys())
     matching = [i for i in matching if i not in exclude] or matching
     if not matching:
         return 0
@@ -115,7 +123,7 @@ def select_best_client(target_dc: int, exclude=()) -> int:
     if len(tied) > 1 and all(client_avg_mbps.get(i, 0) > 0 for i in tied):
         return max(tied, key=lambda i: client_avg_mbps.get(i, 0))
     selected = tied[_rr_counter % len(tied)]
-    _rr_counter = (_rr_counter + 1) % max(len(multi_clients), 1)
+    _rr_counter = (_rr_counter + 1) % max(len(clients), 1)
     return selected
 
 
@@ -134,11 +142,9 @@ def get_parallel_prefetch(client_count: int) -> tuple[int, int]:
     return value, value
 
 
-#----- Reuse (or lazily create) the cached ByteStreamer for a client index
+#----- Reuse (or lazily create) the cached ByteStreamer for a client index (shared with the speed test)
 def _get_streamer(tg_client, index: int) -> ByteStreamer:
-    if tg_client not in _streamer_by_client:
-        _streamer_by_client[tg_client] = ByteStreamer(tg_client, index)
-    return _streamer_by_client[tg_client]
+    return get_streamer(tg_client, index)
 
 
 def warm_streamers() -> None:
@@ -180,18 +186,19 @@ async def warm_first_chunk(stream_id_hash: str, user_name: str = None) -> None:
 
 
 def _prefetch_for(index: int) -> tuple[int, int]:
-    return get_parallel_prefetch(len(multi_clients) - 1)
+    return get_parallel_prefetch(len(_clients()) - 1)
 
 
 #----- Run fetch(streamer) on the best bot in the pool; a bot with a dead connection is skipped
 #----- (and reconnected in the background) so the viewer still gets their stream.
 async def _db_client(fetch, attempts: int = 3):
+    clients = _clients()
     tried: set = set()
     last_error = None
-    for _ in range(max(1, min(attempts, len(multi_clients)))):
+    for _ in range(max(1, min(attempts, len(clients)))):
         index = select_best_client(0, exclude=tried)
         tried.add(index)
-        client = multi_clients[index]
+        client = clients[index]
         streamer = _get_streamer(client, index)
         try:
             return index, streamer, await fetch(streamer)
@@ -252,44 +259,77 @@ _thumb_cache = BoundedDict(200)
 #----- A split ZIP's layout never changes, so seeks reuse it instead of re-reading the index from Telegram
 _zip_entry_cache = BoundedDict(500)
 _THUMB_CACHE_TTL = 3600
+#----- Failed lookups are remembered too, so repeated bad ids don't hit Telegram every time
+_thumb_miss = BoundedDict(2000)
+_THUMB_MISS_TTL = 600
+#----- Telegram fetches (cache misses) per client IP, and at most a few at once for everyone
+_THUMB_FETCH_WINDOW = 60
+_THUMB_FETCH_MAX = 60
+_thumb_fetches = BoundedDict(5000)
+_thumb_fetch_sem = asyncio.Semaphore(4)
 
 
-#----- Serve a Telegram video/document thumbnail (public, used as artwork)
+def _thumb_rate_limited(ip: str) -> bool:
+    now = time.time()
+    recent = [t for t in _thumb_fetches.get(ip, []) if now - t < _THUMB_FETCH_WINDOW]
+    if len(recent) >= _THUMB_FETCH_MAX:
+        _thumb_fetches[ip] = recent
+        return True
+    _thumb_fetches[ip] = recent + [now]
+    return False
+
+
+def _thumb_miss_set(id: str, status: int, detail: str) -> None:
+    _thumb_miss[id] = (status, detail, time.time() + _THUMB_MISS_TTL)
+
+
+#----- Serve a Telegram video/document thumbnail (public, used as artwork).
+#----- Only messages in library channels; misses cached; Telegram fetches rate limited per IP.
 @router.get("/thumb/{id}")
-async def thumb_handler(id: str):
+async def thumb_handler(request: Request, id: str):
     now = time.time()
     cached = _thumb_cache.get(id)
     if cached and now < cached[1]:
         data = cached[0]
+    elif (disk := await thumb_cache.get(id)) is not None:
+        data = disk
+        _thumb_cache[id] = (data, now + _THUMB_CACHE_TTL)
     else:
+        missed = _thumb_miss.get(id)
+        if missed and now < missed[2]:
+            raise HTTPException(status_code=missed[0], detail=missed[1])
         try:
             decoded = await decode_string(id)
-            chat_id = int(f"-100{decoded['chat_id']}")
+            chat_norm = norm_chat_id(decoded["chat_id"])
+            chat_id = int(f"-100{chat_norm}")
             msg_id = int(decoded["msg_id"])
         except Exception:
             raise HTTPException(status_code=400, detail="Invalid thumbnail id")
-        #----- Public endpoint: only serve thumbnails from channels this server indexes
-        cfg = SettingsManager.current()
-        served = {str(c).strip().replace("-100", "") for c in (*cfg.auth_channels, *cfg.manual_channels, *cfg.anime_channels, cfg.skip_channel or "")}
-        if str(decoded["chat_id"]) not in served:
-            raise HTTPException(status_code=404, detail="No thumbnail")
+        if chat_norm not in library_chat_ids():
+            raise HTTPException(status_code=404, detail="Thumbnail unavailable")
         if not multi_clients:
             raise HTTPException(status_code=503, detail="No client available")
+        if _thumb_rate_limited(client_ip_from(request)):
+            raise HTTPException(status_code=429, detail="Too many thumbnail requests", headers={"Retry-After": "30"})
         client = multi_clients[select_best_client(0)]
         try:
-            message = await client.get_messages(chat_id, msg_id)
-            target = get_thumb_download_target(message)
-            if not target:
-                raise HTTPException(status_code=404, detail="No thumbnail")
-            file_id = getattr(target, "file_id", None) or target
-            buf = await client.download_media(file_id, in_memory=True)
-            data = buf.getvalue()
+            async with _thumb_fetch_sem:
+                message = await client.get_messages(chat_id, msg_id)
+                target = get_thumb_download_target(message)
+                if not target:
+                    _thumb_miss_set(id, 404, "No thumbnail")
+                    raise HTTPException(status_code=404, detail="No thumbnail")
+                file_id = getattr(target, "file_id", None) or target
+                buf = await client.download_media(file_id, in_memory=True)
+                data = buf.getvalue()
         except HTTPException:
             raise
         except Exception as e:
             LOGGER.warning(f"[THUMB] fetch failed for {id}: {e}")
+            _thumb_miss_set(id, 404, "Thumbnail unavailable")
             raise HTTPException(status_code=404, detail="Thumbnail unavailable")
         _thumb_cache[id] = (data, now + _THUMB_CACHE_TTL)
+        await thumb_cache.put(id, data)
 
     return PlainResponse(
         content=data,
@@ -307,15 +347,55 @@ _SUBTITLE_MIME = {
 }
 
 
-#----- Serve a subtitle file fully in-memory (files are small)
+#----- verify_token only annotates expiry/limits; byte routes must refuse them
+def _enforce_token_access(token_data: dict) -> None:
+    if not token_data:
+        return
+    if token_data.get("subscription_expired"):
+        raise HTTPException(status_code=403, detail="Subscription expired")
+    if token_data.get("limit_exceeded"):
+        raise HTTPException(status_code=403, detail=f"{str(token_data['limit_exceeded']).capitalize()} data limit reached")
+
+
+#----- Only ids stored as subtitles (tracking.subtitles) are served; cached briefly
+_SUBTITLE_MAX_BYTES = 10 * 1024 * 1024
+_known_subs = BoundedDict(5000)
+_KNOWN_SUB_TTL = 600
+
+
+async def _is_stored_subtitle(chat_norm: str, msg_id: int) -> bool:
+    key = (chat_norm, msg_id)
+    now = time.time()
+    hit = _known_subs.get(key)
+    if hit and now < hit[1]:
+        return hit[0]
+    try:
+        found = bool(await db.dbs["tracking"]["subtitles"].find_one(
+            {"chat_id": int(chat_norm), "msg_id": int(msg_id)}, {"_id": 1}
+        ))
+    except Exception as e:
+        LOGGER.warning(f"[SUBTITLE] lookup failed: {e}")
+        return False
+    _known_subs[key] = (found, now + _KNOWN_SUB_TTL)
+    return found
+
+
+#----- Serve a subtitle file fully in-memory (only small, stored subtitle files)
 @router.get("/sub/{token}/{id}/{name}")
 async def subtitle_handler(token: str, id: str, name: str, token_data: dict = Depends(verify_token)):
+    _enforce_token_access(token_data)
     try:
         decoded = await decode_string(id)
-        chat_id = int(f"-100{decoded['chat_id']}")
+        if not isinstance(decoded, dict) or decoded.get("global") or "parts" in decoded:
+            raise ValueError("not a subtitle id")
+        chat_norm = norm_chat_id(decoded["chat_id"])
+        chat_id = int(f"-100{chat_norm}")
         msg_id = int(decoded["msg_id"])
     except Exception:
         raise HTTPException(status_code=400, detail="Invalid subtitle id")
+
+    if not await _is_stored_subtitle(chat_norm, msg_id):
+        raise HTTPException(status_code=404, detail="Subtitle not found")
 
     if not multi_clients:
         raise HTTPException(status_code=503, detail="No client available")
@@ -323,8 +403,14 @@ async def subtitle_handler(token: str, id: str, name: str, token_data: dict = De
     client = multi_clients[select_best_client(0)]
     try:
         message = await client.get_messages(chat_id, msg_id)
+        media = getattr(message, "document", None)
+        size = getattr(media, "file_size", None) or 0
+        if not media or size > _SUBTITLE_MAX_BYTES:
+            raise HTTPException(status_code=404, detail="Subtitle unavailable")
         buf = await client.download_media(message, in_memory=True)
         data = buf.getvalue()
+    except HTTPException:
+        raise
     except Exception as e:
         LOGGER.warning(f"[SUBTITLE] fetch failed for {id}: {e}")
         raise HTTPException(status_code=404, detail="Subtitle unavailable")
@@ -341,6 +427,31 @@ async def subtitle_handler(token: str, id: str, name: str, token_data: dict = De
 @router.get("/dl/{token}/{id}/{name}")
 @router.head("/dl/{token}/{id}/{name}")
 async def stream_handler(request: Request, token: str, id: str, name: str, token_data: dict = Depends(verify_token)):
+    _enforce_token_access(token_data)
+    try:
+        decoded = await decode_string(id)
+    except Exception:
+        raise HTTPException(status_code=400, detail="Invalid stream id")
+    if not isinstance(decoded, dict):
+        raise HTTPException(status_code=400, detail="Invalid stream id")
+
+    #----- Signed links (issued by the addon) always pass; unsigned ones only for ids stored in the library
+    if not verify_stream_sig(token, id, request.query_params.get("sig")) and not await unsigned_id_allowed(id, decoded):
+        raise HTTPException(status_code=403, detail="Invalid or missing stream signature")
+
+    if not decoded.get("global") and own_bots.active(token_data):
+        try:
+            moved = await own_bots.remap(token_data, decoded)
+            cf = own_bots.worker(token_data)
+            if cf and request.query_params.get("via") == "cf":
+                return RedirectResponse(cf_stream_url(token, await encode_string(moved), quote(name), cf["url"], cf["secret"]), status_code=302)
+            pool = await own_bots.pool_for(token_data)
+            if pool:
+                decoded = moved
+                _pool.set(pool)
+        except Exception as e:
+            LOGGER.warning(f"[OWN BOTS] Falling back to owner bots: {e}")
+
     if request.method != "HEAD":
         asyncio.create_task(record_stream_start(
             token,
@@ -348,7 +459,6 @@ async def stream_handler(request: Request, token: str, id: str, name: str, token
             client_ip_from(request),
             request.headers.get("user-agent", ""),
         ))
-    decoded = await decode_string(id)
 
     if "parts" in decoded:
         if decoded.get("zip"):
@@ -379,11 +489,17 @@ async def media_streamer(request: Request, chat_id: int, msg_id: int, token: str
     start, end = parse_range_header(range_header, file_size)
     req_length = end - start + 1
     chunk_size = 1024 * 1024
-    offset, first_part_cut, last_part_cut, part_count = part_math(start, end, chunk_size)
+    file_name, mime_type = _resolve_filename_mime(file_id)
+    headers, status = _build_stream_headers(mime_type, file_name, req_length, range_header, start, end, file_size)
+
+    #----- HEAD: headers only, no prefetch / extra clients / registry / work_load / usage tracking
+    if request.method == "HEAD":
+        return PlainResponse(status_code=status, headers=headers)
+
+    offset, first_part_cut, last_part_cut, part_count = range_plan(start, end, chunk_size)
     stream_id = secrets.token_hex(8)
     decoded_name = unquote(request.path_params.get("name", ""))
     final_title = await _lookup_title(stream_id_hash, decoded_name)
-    file_name, mime_type = _resolve_filename_mime(file_id)
     meta = {
         "request_path": str(request.url.path),
         "client_host": request.client.host if request.client else None,
@@ -395,11 +511,12 @@ async def media_streamer(request: Request, chat_id: int, msg_id: int, token: str
 
     parallelism, prefetch_count = _prefetch_for(index)
     extra_clients_for_stream = []
-    if parallelism > 1 and len(multi_clients) > 1:
-        other_indices = sorted((i for i in multi_clients if i != index), key=lambda i: work_loads.get(i, 0))
+    clients = _clients()
+    if parallelism > 1 and len(clients) > 1:
+        other_indices = sorted((i for i in clients if i != index), key=lambda i: work_loads.get(i, 0))
 
         async def _get_extra_file_id(ec_idx: int):
-            ec_client = multi_clients[ec_idx]
+            ec_client = clients[ec_idx]
             ec_streamer = _get_streamer(ec_client, ec_idx)
             try:
                 ec_fid = await ec_streamer.get_file_properties(chat_id=chat_id, message_id=msg_id)
@@ -432,11 +549,6 @@ async def media_streamer(request: Request, chat_id: int, msg_id: int, token: str
     )
 
     asyncio.create_task(track_usage(stream_id, token, token_data))
-
-    headers, status = _build_stream_headers(mime_type, file_name, req_length, range_header, start, end, file_size)
-
-    if request.method == "HEAD":
-        return PlainResponse(status_code=status, headers=headers)
     return StreamingResponse(body_gen, headers=headers, status_code=status, media_type=mime_type)
 
 
@@ -450,10 +562,14 @@ async def virtual_media_streamer(request: Request, parts_payload: list, token: s
     start, end = parse_range_header(range_header, file_size)
     req_length = end - start + 1
     chunk_size = 1024 * 1024
+    file_name, mime_type = _resolve_filename_mime(parts[0]["file_id"])
+    headers, status = _build_stream_headers(mime_type, file_name, req_length, range_header, start, end, file_size)
+    if request.method == "HEAD":
+        return PlainResponse(status_code=status, headers=headers)
+
     stream_id = secrets.token_hex(8)
     decoded_name = unquote(request.path_params.get("name", ""))
     final_title = await _lookup_title(stream_id_hash, decoded_name)
-    file_name, mime_type = _resolve_filename_mime(parts[0]["file_id"])
 
     meta = {
         "request_path": str(request.url.path),
@@ -466,20 +582,14 @@ async def virtual_media_streamer(request: Request, parts_payload: list, token: s
     }
 
     parallelism, prefetch_count = _prefetch_for(index)
-
     asyncio.create_task(track_usage(stream_id, token, token_data))
-
-    common_headers, status = _build_stream_headers(mime_type, file_name, req_length, range_header, start, end, file_size)
-
-    if request.method == "HEAD":
-        return PlainResponse(status_code=status, headers=common_headers)
 
     body_gen = virtual_stream_generator(
         parts=parts, start=start, end=end, chunk_size=chunk_size,
         streamer=streamer, client_index=index, request=request, meta=meta,
         stream_id=stream_id, parallelism=parallelism, prefetch_count=prefetch_count,
     )
-    return StreamingResponse(body_gen, headers=common_headers, status_code=status, media_type=mime_type)
+    return StreamingResponse(body_gen, headers=headers, status_code=status, media_type=mime_type)
 
 
 #----- Read a byte range from the concatenated virtual parts into memory
@@ -543,9 +653,13 @@ async def _zip_media_streamer(request, parts_payload, token, token_data, stream_
     range_header = request.headers.get("Range", "")
     start, end = parse_range_header(range_header, inner_size)
     req_length = end - start + 1
-    stream_id = secrets.token_hex(8)
     inner_name = (entry.get("name") or "").split("/")[-1] or unquote(request.path_params.get("name", "")) or "video.mkv"
     mime_type = mimetypes.guess_type(inner_name)[0] or "video/x-matroska"
+    headers, status = _build_stream_headers(mime_type, inner_name, req_length, range_header, start, end, inner_size)
+    if request.method == "HEAD":
+        return PlainResponse(status_code=status, headers=headers)
+
+    stream_id = secrets.token_hex(8)
 
     meta = {
         "request_path": str(request.url.path),
@@ -557,10 +671,6 @@ async def _zip_media_streamer(request, parts_payload, token, token_data, stream_
         "zip_parts": len(parts),
     }
     asyncio.create_task(track_usage(stream_id, token, token_data))
-
-    headers, status = _build_stream_headers(mime_type, inner_name, req_length, range_header, start, end, inner_size)
-    if request.method == "HEAD":
-        return PlainResponse(status_code=status, headers=headers)
 
     body_gen = virtual_stream_generator(
         parts=parts, start=data_offset + start, end=data_offset + end, chunk_size=1024 * 1024,

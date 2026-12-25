@@ -33,7 +33,7 @@ def test_list_uses_db(monkeypatch):
 
 def test_stats_requires_auth():
     r = TestClient(app, follow_redirects=False).get("/stream/stats")
-    assert r.status_code == 302 and r.headers["location"] == "/login"   # no stats without an admin session
+    assert r.status_code == 401   # API path returns JSON 401 without an admin session
 
 
 def test_login_throttle_returns_429():

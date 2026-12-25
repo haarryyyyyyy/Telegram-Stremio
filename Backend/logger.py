@@ -17,7 +17,7 @@ class ISTFormatter(Formatter):
 
 #----- Root logging configuration
 formatter = ISTFormatter("[%(asctime)s] [%(levelname)s] - %(message)s", "%d-%b-%y %I:%M:%S %p")
-file_handler = RotatingFileHandler("log.txt", maxBytes=5 * 1024 * 1024, backupCount=3)   # cap: 20 MB on disk
+file_handler = RotatingFileHandler("log.txt", maxBytes=5 * 1024 * 1024, backupCount=3, encoding="utf-8")   # cap: 20 MB on disk
 stream_handler = StreamHandler()
 file_handler.setFormatter(formatter)
 stream_handler.setFormatter(formatter)
