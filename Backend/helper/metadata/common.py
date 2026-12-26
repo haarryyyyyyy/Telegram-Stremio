@@ -3,8 +3,6 @@ from __future__ import annotations
 
 import asyncio
 import re
-import time
-import unicodedata
 from difflib import SequenceMatcher
 from typing import Dict, Optional
 from urllib.parse import quote
@@ -20,14 +18,8 @@ TVDB_THRESHOLD = 0.55
 KITSU_THRESHOLD = 0.55
 STRONG_MATCH = 0.92
 ALT_TITLE_LOOKUPS = 5
-#----- Name similarity at/above this counts as "the same name" (tie groups, exact-name preference)
-EXACT_NAME = 0.92
-#----- "Title (US)" / "Title (2005)" style disambiguation suffixes score slightly below the bare name
-QUALIFIER_WEIGHT = 0.99
 
 # Combined-file constants (Specials season)
-COMBINED_SEASON = 0
-COMBINED_EPISODE_BASE = 1000
 
 GRADIENT_COVER_BASE = "https://gradient-cover-api.vercel.app"
 
@@ -49,33 +41,9 @@ _SYMBOL_STRIP_RE = re.compile(r"[&.\-:]+")
 _HTML_RE = re.compile(r"<[^>]+>")
 
 
-#----- Cache entries are (timestamp, value). Providers swallow errors and return None/{}/[],
-#----- so "empty" results expire after NEGATIVE_TTL (a timeout or 429 is retried later);
-#----- real results live POSITIVE_TTL (metadata rarely changes; BoundedDict also caps size).
-NEGATIVE_TTL = 600
-POSITIVE_TTL = 24 * 3600
-
-
-def _is_empty_result(value) -> bool:
-    return value is None or (isinstance(value, (dict, list, tuple, set, str)) and not value)
-
-
-def _cache_get(store: dict, key):
-    entry = store.get(key)
-    if not isinstance(entry, tuple) or len(entry) != 2:
-        return False, None
-    ts, value = entry
-    ttl = NEGATIVE_TTL if _is_empty_result(value) else POSITIVE_TTL
-    if time.monotonic() - ts >= ttl:
-        store.pop(key, None)
-        return False, None
-    return True, value
-
-
 async def cached_call(store: dict, key, ns: str, producer):
-    hit, value = _cache_get(store, key)
-    if hit:
-        return value
+    if key in store:
+        return store[key]
     flight_key = (ns, key)
     fut = _INFLIGHT.get(flight_key)
     if fut is not None:
@@ -90,17 +58,11 @@ async def cached_call(store: dict, key, ns: str, producer):
             fut.set_exception(e)
             fut.exception()
         raise
-    store[key] = (time.monotonic(), result)
+    store[key] = result
     _INFLIGHT.pop(flight_key, None)
     if not fut.done():
         fut.set_result(result)
     return result
-
-
-#----- Drop TMDB-derived entries (called when the TMDB API key changes)
-def clear_tmdb_caches() -> None:
-    for store in (TMDB_SEARCH_CACHE, TMDB_DETAILS_CACHE, EPISODE_CACHE, ALT_TITLES_CACHE):
-        store.clear()
 
 
 def strip_html(text: str) -> str:
@@ -109,17 +71,10 @@ def strip_html(text: str) -> str:
     return re.sub(r"\s+", " ", _HTML_RE.sub(" ", text)).strip()
 
 
-#----- Latin-only text loses its accents ("Shōgun" -> "Shogun"); other scripts are left alone
-def _fold_accents(text: str) -> str:
-    if not text or not all(ord(c) < 0x250 or unicodedata.combining(c) for c in text):
-        return text
-    return "".join(c for c in unicodedata.normalize("NFKD", text) if not unicodedata.combining(c))
-
-
 def normalize_title(title: str) -> str:
     if not title:
         return ""
-    t = _fold_accents(title).lower().strip()
+    t = title.lower().strip()
     t = re.sub(r"^\b(the|a|an)\b\s+", "", t)
     t = re.sub(r"[^\w\s]", " ", t)
     return re.sub(r"\s+", " ", t).strip()
@@ -169,9 +124,8 @@ def score_candidate(
     result_year: int,
     year_reliable: bool = True,
     year_lower_bound: bool = False,
-    weight: float = 1.0,
 ) -> float:
-    score = title_similarity(query_title, result_title) * weight
+    score = title_similarity(query_title, result_title)
     if score < 0.5:
         return score
 
@@ -184,13 +138,8 @@ def score_candidate(
 
     if query_year and result_year:
         if year_lower_bound:
-            #----- Series: a first-air year within one of the filename year beats same-name shows from other years
-            diff = int(query_year) - result_year
-            if score >= 0.80:
-                if abs(diff) <= 1:
-                    score += 0.25
-                elif diff > 1:
-                    score += 0.15 / (1 + diff * 0.1)
+            if int(query_year) >= result_year and score >= 0.80:
+                score += 0.15 / (1 + (int(query_year) - result_year) * 0.1)
             return score
         diff = abs(int(query_year) - result_year)
         if year_reliable:
@@ -246,28 +195,6 @@ def collect_title_aliases(*groups) -> list:
     return out
 
 
-_QUALIFIER_RE = re.compile(r"\s*\((?:(?:19|20)\d{2}|[A-Za-z]{2,3})\)\s*$")
-
-
-#----- (title, weight) pairs: every alias, plus "Name (US)" / "Name (2005)" without the suffix at QUALIFIER_WEIGHT
-def weighted_titles(primary_title: str, aliases=None) -> list:
-    best: dict = {}
-    for t in collect_title_aliases(primary_title, aliases):
-        for title, weight in ((t, 1.0), (_QUALIFIER_RE.sub("", t), QUALIFIER_WEIGHT)):
-            key = title.lower()
-            if title and weight > best.get(key, (None, 0.0))[1]:
-                best[key] = (title, weight)
-    return list(best.values())
-
-
-#----- Best plain name similarity (no year bonus) against a candidate's title and aliases
-def alias_similarity(query_title: str, primary_title: str, aliases=None) -> float:
-    return max(
-        (title_similarity(query_title, t) * w for t, w in weighted_titles(primary_title, aliases)),
-        default=0.0,
-    )
-
-
 def score_candidate_aliases(
     query_title: str,
     query_year: Optional[int],
@@ -282,16 +209,15 @@ def score_candidate_aliases(
     Used by TVDB / TMDB / Kitsu / Cinemeta so alternate names, translations,
     and abbreviations participate in matching — not only the canonical title.
     """
-    titles = weighted_titles(primary_title, aliases)
+    titles = collect_title_aliases(primary_title, aliases)
     if not titles:
         return 0.0
     best = 0.0
-    for t, weight in titles:
+    for t in titles:
         s = score_candidate(
             query_title, query_year, t, result_year,
             year_reliable=year_reliable,
             year_lower_bound=year_lower_bound,
-            weight=weight,
         )
         if s > best:
             best = s

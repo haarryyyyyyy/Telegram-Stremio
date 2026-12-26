@@ -1,5 +1,4 @@
 import asyncio
-import logging
 import pytz
 import json
 import os
@@ -15,7 +14,6 @@ from fastapi.responses import FileResponse, StreamingResponse
 import Backend
 from Backend import StartTime, __version__, db
 from Backend.fastapi.routes.stream_routes import _streamer_by_client
-from Backend.fastapi.security.credentials import DEFAULT_PW_DETAIL, uses_default_password
 from Backend.helper.analytics import get_activity_overview
 from Backend.helper.auto_catalog import (
     get_auto_catalog_settings,
@@ -25,11 +23,10 @@ from Backend.helper.auto_catalog import (
     update_auto_catalog_settings,
 )
 from Backend.helper.backup import export_config, import_config
-from Backend.helper.custom_dl import _speed_test_single_client, get_streamer, run_speed_test
+from Backend.helper.custom_dl import ByteStreamer, _speed_test_single_client, run_speed_test
 from Backend.helper.encrypt import decode_string, encode_string
 from Backend.helper.health import run_health_checks
 from Backend.helper.manual_add import resolve_telegram_message, retag_media, stamp_caption_by_ref
-from Backend.helper import own_bots
 from Backend.helper.pyro import resolve_video_thumb_url
 from Backend.helper.metadata import (
     build_id_link,
@@ -42,16 +39,13 @@ from Backend.helper.metadata import (
     search_movie_candidates,
     search_tv_candidates,
 )
-from Backend.helper.metadata.episode_refresh import refresh_episode_metadata
 from Backend.helper.passwords import hash_password, verify_password
 from Backend.helper.pyro import get_readable_file_size, get_readable_time
-from Backend.helper.scan_manager import dbcheck_manager, duplicate_manager, low_quality_manager, scan_manager
-from Backend.helper.match_review import language_fix_job, mark_manual, mark_review_ok, wrong_match_scan
+from Backend.helper.scan_manager import dbcheck_manager, duplicate_manager, scan_manager
 from Backend.helper.session_auth import get_session_status, logout, start_login, submit_code, submit_password
-from Backend.helper.settings_manager import LOW_QUALITY_UPLOAD_MODES, SettingsManager
+from Backend.helper.settings_manager import SettingsManager
 from Backend.helper import task_manager
 from Backend.helper.task_manager import delete_messages_batch
-from Backend.helper import skipped_files
 from Backend.helper.skipped_files import import_skip_channel, import_state, retry_skipped
 from Backend.fastapi.security import tokens as token_cache
 from Backend.helper.split_files import strip_part_suffix
@@ -147,17 +141,12 @@ async def list_media_api(
     page: int = Query(1, ge=1),
     page_size: int = Query(24, ge=1, le=100),
     search: str = Query("", max_length=100),
-    custom: bool = Query(False),
-    review: bool = Query(False),
+    custom: bool = Query(False)
 ):
     try:
         key = "movies" if media_type == "movie" else "tv_shows"
         #----- Custom (manually added) titles carry a negative synthetic tmdb_id
-        extra_filter = {"tmdb_id": {"$lt": 0}} if custom else {}
-        #----- "Needs review": only titles flagged as an uncertain match
-        if review:
-            extra_filter["needs_review"] = {"$exists": True, "$ne": None}
-        extra_filter = extra_filter or None
+        extra_filter = {"tmdb_id": {"$lt": 0}} if custom else None
         if search:
             result = await db.search_documents(search, page, page_size, extra_filter=extra_filter, media_type=media_type)
             total = result["total_count"]
@@ -191,8 +180,6 @@ async def delete_media_api(
             return {"message": "Media deleted successfully"}
         else:
             raise HTTPException(status_code=404, detail="Media not found")
-    except HTTPException:
-        raise
     except Exception as e:
         raise HTTPException(status_code=500, detail=str(e))
 
@@ -246,23 +233,14 @@ async def update_media_api(
                 except (ValueError, TypeError):
                     pass
         update_data = {k: v for k, v in update_data.items() if v != ""}
-        #----- Review flags are only changed through their own endpoints
-        for key in ("needs_review", "review_ok", "manual_match_at", "manually_edited_at", "manual_add_at"):
-            update_data.pop(key, None)
         if "title" in update_data:
             update_data["title_english"] = update_data["title"]
-        before = await db.get_document(media_type, tmdb_id, db_index) or {}
         result = await db.update_document(media_type, tmdb_id, db_index, update_data)
         if result:
-            #----- A hand-corrected title/year is a manual fix: the wrong-match scan leaves it alone
-            if any(k in update_data and update_data[k] != before.get(k) for k in ("title", "release_year")):
-                await mark_manual(db, media_type, tmdb_id, db_index, field="manually_edited_at")
             return {"message": "Media updated successfully"}
         else:
             raise HTTPException(status_code=404, detail="Media not found or no changes made")
             
-    except HTTPException:
-        raise
     except Exception as e:
         raise HTTPException(status_code=500, detail=str(e))
 
@@ -278,8 +256,6 @@ async def get_media_details_api(
             return result
         else:
             raise HTTPException(status_code=404, detail="Media not found")
-    except HTTPException:
-        raise
     except Exception as e:
         raise HTTPException(status_code=500, detail=str(e))
 
@@ -291,8 +267,6 @@ async def delete_movie_quality_api(tmdb_id: str | int, db_index: int, id: str):
             return {"message": "Quality deleted successfully"}
         else:
             raise HTTPException(status_code=404, detail="Quality not found")
-    except HTTPException:
-        raise
     except Exception as e:
         raise HTTPException(status_code=500, detail=str(e))
 
@@ -306,8 +280,6 @@ async def delete_tv_quality_api(
             return {"message": "deleted successfully"}
         else:
             raise HTTPException(status_code=404, detail="Quality not found")
-    except HTTPException:
-        raise
     except Exception as e:
         raise HTTPException(status_code=500, detail=str(e))
 
@@ -321,8 +293,6 @@ async def delete_tv_episode_api(
             return {"message": "Episode deleted successfully"}
         else:
             raise HTTPException(status_code=404, detail="Episode not found")
-    except HTTPException:
-        raise
     except Exception as e:
         raise HTTPException(status_code=500, detail=str(e))
 
@@ -334,8 +304,6 @@ async def delete_tv_season_api(tmdb_id: str | int, db_index: int, season: int):
             return {"message": "Season deleted successfully"}
         else:
             raise HTTPException(status_code=404, detail="Season not found")
-    except HTTPException:
-        raise
     except Exception as e:
         raise HTTPException(status_code=500, detail=str(e))
 
@@ -403,13 +371,6 @@ async def set_token_expiry_api(token: str, payload: dict) -> dict:
 async def grant_lifetime_api() -> dict:
     count = await db.grant_lifetime_to_unlinked()
     return {"status": "success", "updated": count, "message": f"{count} token(s) marked as lifetime."}
-
-async def update_token_cf_api(token: str, payload: dict):
-    try:
-        await own_bots.set_worker(token, payload.get("cf_url"), payload.get("cf_secret"))
-    except ValueError as e:
-        raise HTTPException(status_code=400, detail=str(e))
-    return {"message": "Cloudflare proxy saved"}
 
 async def update_token_limits_api(token: str, payload: dict):
     token_cache.clear_cache()  # changes must apply to the next request, not 15 s later
@@ -495,8 +456,8 @@ async def speed_test_stream_api(
         #----- Resolve the FileId to report the target DC
         target_dc = "?"
         try:
-            primary_idx = 0 if 0 in multi_clients else next(iter(multi_clients))
-            streamer = get_streamer(multi_clients[primary_idx], primary_idx)
+            primary_client = multi_clients.get(0) or next(iter(multi_clients.values()))
+            streamer = ByteStreamer(primary_client)
             file_id = await streamer.get_file_properties(chat_id, int(msg_id))
             target_dc = file_id.dc_id
         except Exception:
@@ -682,13 +643,7 @@ async def get_all_tokens_api() -> dict:
                 "monthly_limit_gb": limits.get("monthly_limit_gb") or 0,
                 "daily_bytes": (usage.get("daily") or {}).get("bytes", 0),
                 "monthly_bytes": (usage.get("monthly") or {}).get("bytes", 0),
-                "addon_url": (
-                    f"{SettingsManager.current().base_url}/stremio/{token_str}/manifest.json"
-                    if token_str else None
-                ),
-                "own_bots": own_bots.public(token_doc["own_bots"]) if token_doc.get("own_bots") else None,
-                "cf_url": (token_doc.get("cf") or {}).get("url", ""),
-                "cf_secret": (token_doc.get("cf") or {}).get("secret", ""),
+                "addon_url": f"{SettingsManager.current().base_url}/stremio/{token_str}/manifest.json" if token_str else None,
             })
 
         #----- Active first, expired last
@@ -814,33 +769,16 @@ async def apply_media_rescan_api(request: Request, tmdb_id: str | int, db_index:
     if not metadata:
         raise HTTPException(status_code=404, detail="Unable to fetch metadata for selected item.")
 
-    episode_refresher = None
-    if media_type == "tv":
-        #----- Same show: a provider miss keeps current episode data; a different show starts clean
-        keep_existing = not db._metadata_identity_changed(current_doc, metadata)
-
-        async def episode_refresher(doc: dict) -> list:
-            return await refresh_episode_metadata(
-                doc, doc.get("imdb_id"), metadata.get("tmdb_id"), keep_existing=keep_existing,
-            )
-
     updated_doc = await db.replace_media_metadata(
         media_type=media_type,
         tmdb_id=tmdb_id,
         db_index=db_index,
         metadata=metadata,
-        episode_refresher=episode_refresher,
     )
 
     if not updated_doc:
         raise HTTPException(status_code=500, detail="Failed to replace media metadata.")
-    #----- A person chose this match: clear any review flag and never auto-flag it again
-    await mark_manual(db, media_type, updated_doc.get("tmdb_id"), updated_doc.get("db_index", db_index))
-    updated_doc.pop("needs_review", None)
-    updated_doc["review_ok"] = True
     asyncio.create_task(retag_media(_scan_client(), media_type, updated_doc))
-    #----- Language / OTT catalogs for the new match (held back while it was flagged)
-    start_single_media_catalog_sync(db, tmdb_id=updated_doc.get("tmdb_id"), media_type=media_type)
 
     return {
         "success": True,
@@ -850,49 +788,6 @@ async def apply_media_rescan_api(request: Request, tmdb_id: str | int, db_index:
         "media_type": media_type,
         "data": updated_doc,
 }
-
-
-#----- "Match is correct": clear the review flag and never flag this title again
-async def clear_media_review_api(tmdb_id: str | int, db_index: int, media_type: str):
-    if media_type not in ("movie", "tv"):
-        raise HTTPException(status_code=400, detail="Invalid media_type.")
-    tmdb_id = _require_tmdb_id(tmdb_id)
-    if not await mark_review_ok(db, media_type, tmdb_id, db_index):
-        raise HTTPException(status_code=404, detail="Media not found.")
-    #----- Catalog tags were held back while flagged: add them now
-    start_single_media_catalog_sync(db, tmdb_id=tmdb_id, media_type=media_type)
-    return {"status": "success", "message": "Marked as a correct match."}
-
-
-#----- Tools: wrong-match scan / language data fix (background jobs)
-async def start_wrong_match_scan_api() -> dict:
-    result = await wrong_match_scan.start(db)
-    if not result.get("ok"):
-        raise HTTPException(status_code=409, detail=result.get("message"))
-    return {"status": "success", **result}
-
-
-async def cancel_wrong_match_scan_api() -> dict:
-    return {"status": "success", **(await wrong_match_scan.cancel())}
-
-
-async def wrong_match_scan_status_api() -> dict:
-    return {"status": "success", "data": wrong_match_scan.get_status()}
-
-
-async def start_language_fix_api() -> dict:
-    result = await language_fix_job.start(db)
-    if not result.get("ok"):
-        raise HTTPException(status_code=409, detail=result.get("message"))
-    return {"status": "success", **result}
-
-
-async def cancel_language_fix_api() -> dict:
-    return {"status": "success", **(await language_fix_job.cancel())}
-
-
-async def language_fix_status_api() -> dict:
-    return {"status": "success", "data": language_fix_job.get_status()}
 
 
 #----- Manual add: fetch full metadata for a selected TMDB/IMDB title to autofill the form
@@ -1203,8 +1098,6 @@ async def manual_add_media_api(payload: dict) -> dict:
     result_tmdb_id = base["tmdb_id"]
     location = await db.find_media_doc(media_type, result_tmdb_id)
     result_db_index = location[1] if location else db.current_db_index
-    if location:
-        await mark_manual(db, media_type, result_tmdb_id, result_db_index, field="manual_add_at")
 
     #----- Assign to selected custom catalogs before triggering auto sync, so any
     #----- exclusivity is stamped on the doc first and auto sync correctly skips it.
@@ -1627,11 +1520,6 @@ async def get_settings_api() -> dict:
 
 async def update_settings_api(payload: dict) -> dict:
 
-    #----- While the default "admin" password is in use, a save must replace it
-    new_pw = str(payload.get("admin_password") or "").strip()
-    if uses_default_password() and (not new_pw or new_pw == "admin"):
-        raise HTTPException(status_code=403, detail=DEFAULT_PW_DETAIL)
-
     #----- Empty password string means leave it unchanged
     if "admin_password" in payload and not str(payload["admin_password"]).strip():
         del payload["admin_password"]
@@ -1639,12 +1527,12 @@ async def update_settings_api(payload: dict) -> dict:
         del payload["session_secret"]
 
     #----- Type coercion and validation
-    bool_keys = {"replace_mode", "duplicate_protection", "hide_catalog", "show_proxy_and_non_proxy_both", "mediaflow_proxy", "announce_new_content", "delete_on_metadata_fail", "better_poster_enabled", "rpdb_enabled", "spatial_poster_enabled", "fanart_enabled", "fanart_shuffle", "fanart_low_res_poster", "low_quality_auto_replace", "low_quality_auto_replace_delete_file"}
+    bool_keys = {"replace_mode", "duplicate_protection", "hide_catalog", "show_proxy_and_non_proxy_both", "mediaflow_proxy", "announce_new_content", "delete_on_metadata_fail", "better_poster_enabled", "rpdb_enabled", "spatial_poster_enabled", "fanart_enabled", "fanart_shuffle", "fanart_low_res_poster"}
     for key in bool_keys:
         if key in payload:
             payload[key] = bool(payload[key])
 
-    list_str_keys = {"auth_channels", "multi_tokens", "helper_tokens", "extra_databases", "anime_channels", "manual_channels"}
+    list_str_keys = {"auth_channels", "multi_tokens", "extra_databases", "anime_channels", "manual_channels"}
     for key in list_str_keys:
         if key in payload:
             if not isinstance(payload[key], list):
@@ -1672,10 +1560,6 @@ async def update_settings_api(payload: dict) -> dict:
         if key in payload:
             payload[key] = str(payload[key] or "")[:20000]
 
-    if "low_quality_upload_mode" in payload:
-        payload["low_quality_upload_mode"] = str(payload["low_quality_upload_mode"] or "off").strip()
-        if payload["low_quality_upload_mode"] not in LOW_QUALITY_UPLOAD_MODES:
-            raise HTTPException(status_code=400, detail="low_quality_upload_mode must be 'off', 'skip' or 'skip_notify'")
 
     if "rpdb_api_key" in payload:
         payload["rpdb_api_key"] = str(payload["rpdb_api_key"] or "").strip()
@@ -2160,33 +2044,6 @@ async def purge_duplicates_api(payload: dict | None = None) -> dict:
     return {"status": "success" if result.get("ok") else "error", **result}
 
 
-#----- ── Low-quality (CAM/TS) cleanup ──
-async def start_low_quality_check_api() -> dict:
-    result = await low_quality_manager.start()
-    if not result.get("ok"):
-        raise HTTPException(status_code=409, detail=result.get("message", "Could not start low-quality scan."))
-    return {"status": "success", **result}
-
-
-async def cancel_low_quality_check_api() -> dict:
-    result = await low_quality_manager.cancel()
-    return {"status": "success" if result.get("ok") else "error", **result}
-
-
-async def low_quality_check_status_api() -> dict:
-    return {"status": "success", "data": low_quality_manager.get_status()}
-
-
-#----- Remove the selected low-quality streams; delete_file also deletes their Telegram messages
-async def purge_low_quality_api(payload: dict | None = None) -> dict:
-    payload = payload or {}
-    stream_ids = payload.get("stream_ids")
-    if not isinstance(stream_ids, list) or not stream_ids:
-        raise HTTPException(status_code=400, detail="Provide 'stream_ids'.")
-    result = await low_quality_manager.purge([str(h) for h in stream_ids], delete_file=bool(payload.get("delete_file")))
-    return {"status": "success" if result.get("ok") else "error", **result}
-
-
 #----- Purge dead links (from last dbcheck, flagged in DB, or a specific set)
 async def purge_dead_links_api(payload: dict | None = None) -> dict:
     payload = payload or {}
@@ -2319,25 +2176,14 @@ async def health_report_api(force: bool = False) -> dict:
 
 
 #----- Tail of the log file for the web viewer (was /log)
-#----- Last n lines, reading at most the final 1 MB instead of the whole file
-def _tail_lines(path: str, n: int, max_bytes: int = 1024 * 1024) -> str:
-    with open(path, "rb") as f:
-        f.seek(0, os.SEEK_END)
-        size = f.tell()
-        f.seek(max(0, size - max_bytes))
-        data = f.read()
-    lines = data.decode("utf-8", errors="replace").splitlines(keepends=True)
-    if size > max_bytes and lines:
-        lines = lines[1:]  # first line is probably cut
-    return "".join(lines[-n:])
-
-
 async def get_logs_api(lines: int = 300) -> dict:
     path = os.path.abspath(LOG_FILE)
     if not os.path.exists(path):
         return {"status": "error", "message": "Log file not found.", "log": ""}
     try:
-        return {"status": "success", "log": _tail_lines(path, max(1, min(lines, 2000)))}
+        with open(path, "r", encoding="utf-8", errors="replace") as f:
+            tail = f.readlines()[-max(1, min(lines, 2000)):]
+        return {"status": "success", "log": "".join(tail)}
     except Exception as e:
         return {"status": "error", "message": str(e), "log": ""}
 
@@ -2348,24 +2194,6 @@ async def download_logs_api():
     if not os.path.exists(path):
         raise HTTPException(status_code=404, detail="Log file not found.")
     return FileResponse(path, filename="log.txt", media_type="text/plain")
-
-
-#----- Best effort before exec: close Telegram sessions cleanly (session storage saved) and flush logs
-async def _stop_clients_before_exec(timeout: float = 10.0) -> None:
-    clients, seen = [], set()
-    for c in (StreamBot, botmod.Userbot, *multi_clients.values()):
-        if c is not None and id(c) not in seen and getattr(c, "is_connected", False):
-            seen.add(id(c))
-            clients.append(c)
-    try:
-        await asyncio.wait_for(asyncio.gather(*(c.stop() for c in clients), return_exceptions=True), timeout)
-    except Exception as e:
-        LOGGER.warning(f"Restart: client stop incomplete: {e}")
-    for handler in logging.getLogger().handlers:
-        try:
-            handler.flush()
-        except Exception:
-            pass
 
 
 #----- Run the updater then re-exec the app; runs after the HTTP response is flushed
@@ -2383,7 +2211,6 @@ async def _perform_restart(delay: float = 1.0) -> None:
         LOGGER.error("Restart aborted: uv not found in PATH.")
         return
     LOGGER.info("Web-triggered restart: re-executing app...")
-    await _stop_clients_before_exec()
     os.execl(uv_path, uv_path, "run", "-m", "Backend")
 
 

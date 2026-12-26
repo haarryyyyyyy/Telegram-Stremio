@@ -18,21 +18,17 @@ from Backend.helper.bounded import BoundedDict
 from Backend.config import Telegram
 from Backend.helper.analytics import client_ip_from, record_client
 from Backend.fastapi.security.tokens import verify_token
-from Backend.helper import own_bots
 from Backend.helper.cf_stream import cf_enabled, cf_stream_url
 from Backend.fastapi.themes import get_theme, theme_key
 from Backend.helper.fanart import fanart_artwork
 from Backend.helper.metadata.providers.cinemeta import get_detail
 from Backend.helper.metadata import resolve_cover_url, tmdb_api_key, get_tmdb_client, format_tmdb_image
 from Backend.helper.database import convert_objectid_to_str
-from Backend.helper.encrypt import decode_string, encode_string
 from Backend.helper.split_files import parse_combined_episodes, combined_name_key
 from Backend.helper.stream_badges import badge_images, badge_lines
 from Backend.helper.settings_manager import SettingsManager
-from Backend.helper.visibility import token_can_view
 from Backend.helper.stream_formatter import format_stream
 from Backend.helper.subtitles import get_subtitles_for, stremio_subtitle_entries
-from Backend.helper.stream_sig import with_sig
 from Backend.logger import LOGGER
 from Backend.pyrofork.bot import get_streambot_url
 
@@ -453,30 +449,8 @@ GENRES = [
 #----- Rebinds gradient covers and app-served /thumb paths to the current hosts.
 def _abs_media_url(value: str) -> str:
     value = resolve_cover_url(value)
-    #----- tmpfiles.org links (old thumbnail uploads) expire after ~1 h: treat as missing
-    if "tmpfiles.org/" in value:
-        return ""
     idx = value.find("/thumb/")
     return f"{SettingsManager.current().base_url}{value[idx:]}" if idx != -1 else value
-
-
-#----- Episode artwork; a dead tmpfiles.org thumb falls back to this app's /thumb of the episode file
-async def _episode_thumbnail(episode: dict) -> str:
-    value = episode.get("episode_backdrop") or episode.get("thumbnail") or ""
-    if "tmpfiles.org/" not in value:
-        return _abs_media_url(value)
-    base_url = SettingsManager.current().base_url
-    for q in episode.get("telegram") or []:
-        try:
-            decoded = await decode_string(q.get("id"))
-            first = (decoded.get("parts") or [decoded])[0]
-            if decoded.get("global") or first.get("chat_id") is None:
-                continue
-            thumb_id = await encode_string({"chat_id": first["chat_id"], "msg_id": first["msg_id"]})
-            return f"{base_url}/thumb/{thumb_id}" if base_url else ""
-        except Exception:
-            continue
-    return ""
 
 
 BETTERPOSTER_DEFAULT = "https://btttr.cc/poster/imdb/poster-default/{imdb_id}.jpg"
@@ -817,8 +791,7 @@ async def get_manifest(token: str, token_data: dict = Depends(verify_token)):
         "id": f"telegram.media.{token[:8]}",
         "version": addon_version,
         "name": addon_name,
-        "logo": "https://raw.githubusercontent.com/weebzone/Telegram-Stremio/master/assets/brand/logo-256.png",
-        "background": "https://raw.githubusercontent.com/weebzone/Telegram-Stremio/master/assets/brand/background.png",
+        "logo": "https://i.postimg.cc/XqWnmDXr/Picsart-25-10-09-08-09-45-867.png",
         "description": addon_desc,
         "types": ["movie", "series"],
         "resources": resources,
@@ -1747,8 +1720,7 @@ async def get_meta(token: str, media_type: str, id: str, token_data: dict = Depe
         kitsu_id=kitsu_id,
         tmdb_id=tmdb_id,
         media_type=media_type,
-        #----- Keep only episode quality ids (needed to replace dead tmpfiles thumbs with /thumb)
-        projection={"telegram": 0, **{f"seasons.episodes.telegram.{k}": 0 for k in ("name", "ptn", "parts", "group_key", "quality", "size")}}
+        projection={"telegram": 0, "seasons.episodes.telegram": 0}
     )
     if not media:
         fallback_meta = await _cached_external_meta(id, parsed, media_type)
@@ -1812,6 +1784,8 @@ async def get_meta(token: str, media_type: str, id: str, token_data: dict = Depe
             episodes = season.get("episodes") or []
             for episode in sorted(episodes, key=_enum):
                 e_num = _enum(episode)
+                if not episodes:
+                    continue
                 abs_ep = episode.get("absolute_episode")
                 if parsed["is_kitsu"] and kitsu_id is not None:
                     if abs_ep is not None:
@@ -1836,8 +1810,9 @@ async def get_meta(token: str, media_type: str, id: str, token_data: dict = Depe
                         or "No description available for this episode yet."
                     ),
                     "released": episode.get("released") or episode.get("episode_released") or yesterday,
-                    "thumbnail": await _episode_thumbnail(episode)
-                    or "https://raw.githubusercontent.com/weebzone/Colab-Tools/refs/heads/main/no_episode_backdrop.png",
+                    "thumbnail": _abs_media_url(
+                        episode.get("episode_backdrop") or episode.get("thumbnail")
+                    ) or "https://raw.githubusercontent.com/weebzone/Colab-Tools/refs/heads/main/no_episode_backdrop.png",
                     "imdb_id": episode.get("imdb_id") or media.get("imdb_id") or ("" if parsed.get("is_tmdb") or parsed["is_kitsu"] else id),
                 })
         meta_obj["videos"] = videos
@@ -1850,36 +1825,13 @@ async def get_meta(token: str, media_type: str, id: str, token_data: dict = Depe
 @router.get("/{token}/subtitles/{media_type}/{id}/{extra:path}.json")
 @router.get("/{token}/subtitles/{media_type}/{id}.json")
 async def get_subtitles(token: str, media_type: str, id: str, extra: Optional[str] = None, token_data: dict = Depends(verify_token)):
-    parsed = _parse_stremio_id(id)
-    imdb_id = parsed["imdb_id"]
-    kitsu_id = parsed["kitsu_id"]
-    tmdb_id = parsed["tmdb_id"]
-    season, episode = parsed["season_num"], parsed["episode_num"]
-    if not imdb_id and kitsu_id is None and tmdb_id is None:
+    try:
+        parts = id.split(":")
+        imdb_id = parts[0]
+        season = int(parts[1]) if len(parts) > 1 else None
+        episode = int(parts[2]) if len(parts) > 2 else None
+    except (ValueError, IndexError):
         return {"subtitles": []}
-
-    #----- Same visibility rule as streams/meta: hidden titles keep their subtitles hidden
-    if not await _title_allowed(imdb_id=imdb_id, token_data=token_data, kitsu_id=kitsu_id, tmdb_id=tmdb_id, media_type=media_type):
-        return {"subtitles": []}
-
-    #----- Subtitles are stored by imdb_id: resolve kitsu:/tmdb: ids (and absolute episodes) through the library doc
-    if not imdb_id:
-        is_episode = media_type == "series" and episode is not None
-        doc = await db.get_media_details(
-            kitsu_id=kitsu_id,
-            tmdb_id=tmdb_id,
-            media_type=media_type,
-            season_number=season if is_episode else None,
-            episode_number=episode if is_episode else None,
-            absolute_episode=parsed["absolute_episode"] if is_episode else None,
-            projection=None if is_episode else {"imdb_id": 1},
-        )
-        imdb_id = (doc or {}).get("imdb_id")
-        if not imdb_id:
-            return {"subtitles": []}
-        if is_episode:
-            season = doc.get("season_number", season)
-            episode = doc.get("episode_number", episode)
 
     db_media_type = "tv" if media_type == "series" else "movie"
     subs = await get_subtitles_for(imdb_id, db_media_type, season, episode)
@@ -2016,7 +1968,6 @@ async def get_streams(
             "title": media_details.get("title"), "year": media_details.get("release_year"),
             "season": season_num, "episode": episode_num,
         }
-        via = own_bots.stream_via(token_data)
         for quality in media_details.get("telegram", []):
             if quality.get("id"):
                 filename = quality.get("name", "")
@@ -2033,14 +1984,10 @@ async def get_streams(
                 )
 
                 sort_name = stream_name
-                original_url = with_sig(f"{SettingsManager.current().base_url}/dl/{token}/{quality.get('id')}/video.mkv", token, quality.get('id'))
+                original_url = f"{SettingsManager.current().base_url}/dl/{token}/{quality.get('id')}/video.mkv"
                 proxy_url = build_proxy_url(original_url)
-                if via:
-                    cf_url = f"{original_url}&via=cf" if via != "bots" else None
-                    cf_only = via == "cloudflare"
-                else:
-                    cf_url = cf_stream_url(token, quality.get('id'), "video.mkv") if cf_enabled() else None
-                    cf_only = cf_url and SettingsManager.current().cf_stream_mode == "cloudflare"
+                cf_url = cf_stream_url(token, quality.get('id'), "video.mkv") if cf_enabled() else None
+                cf_only = cf_url and SettingsManager.current().cf_stream_mode == "cloudflare"
 
                 def add(suffix, url, proxied=False):
                     name, title = stream_name, stream_title
@@ -2214,70 +2161,21 @@ async def get_addon_config(token: str):
     doc = await db.get_api_token(token)
     if not doc:
         raise HTTPException(status_code=404, detail="Invalid token")
-    return {"config": doc.get("config") or {}, "catalogs": await _addon_catalogs_for_token(doc), "own_bots": own_bots.addon_view(doc)}
-
-
-#----- Changing addon config / own bots needs a token that is still allowed to stream.
-#----- Reading config and turning own bots off stay open (harmless, and lets expired users clean up).
-async def _active_token_doc(token: str) -> dict:
-    try:
-        token_data = await verify_token(token)
-    except HTTPException:
-        raise HTTPException(status_code=404, detail="Invalid token")
-    if token_data.get("subscription_expired"):
-        raise HTTPException(status_code=403, detail="Subscription expired")
-    if token_data.get("limit_exceeded"):
-        raise HTTPException(status_code=403, detail="Usage limit reached")
-    return token_data
-
-
-#----- Each own-bots verify may start up to 10 bot clients: cap attempts per token
-_OWN_BOTS_WINDOW = 600
-_OWN_BOTS_MAX = 5
-_own_bots_attempts = BoundedDict(2000)
-
-
-def _own_bots_rate_limited(token: str) -> bool:
-    now = time.time()
-    recent = [t for t in _own_bots_attempts.get(token, []) if now - t < _OWN_BOTS_WINDOW]
-    if len(recent) >= _OWN_BOTS_MAX:
-        _own_bots_attempts[token] = recent
-        return True
-    _own_bots_attempts[token] = recent + [now]
-    return False
+    return {"config": doc.get("config") or {}, "catalogs": await _addon_catalogs_for_token(doc)}
 
 
 #----- Persist this token's addon config (public, used by configure page)
 @router.post("/{token}/addon-config")
 async def save_addon_config(token: str, payload: dict):
-    doc = await _active_token_doc(token)
+    doc = await db.get_api_token(token)
+    if not doc:
+        raise HTTPException(status_code=404, detail="Invalid token")
     valid_q = {"480p", "720p", "1080p", "4K"}
     config = {
         "quality_sort": "asc" if payload.get("quality_sort") == "asc" else "desc",
         "quality_filter": [q for q in (payload.get("quality_filter") or []) if q in valid_q],
         "hidden_catalogs": [str(x) for x in (payload.get("hidden_catalogs") or [])],
         "catalog_order": [str(x) for x in (payload.get("catalog_order") or [])],
-        "stream_via": payload.get("stream_via") if payload.get("stream_via") in own_bots.STREAM_VIA else "bots",
     }
     await db.set_token_config(token, config)
     return {"ok": True, "config": config}
-
-
-@router.post("/{token}/own-bots")
-async def save_own_bots(token: str, payload: dict):
-    doc = await _active_token_doc(token)
-    if _own_bots_rate_limited(token):
-        raise HTTPException(status_code=429, detail="Too many attempts. Try again in a few minutes.")
-    try:
-        return await own_bots.verify(doc, payload.get("channel"), payload.get("keep") or [], payload.get("add") or [])
-    except ValueError as e:
-        raise HTTPException(status_code=400, detail=str(e))
-
-
-@router.delete("/{token}/own-bots")
-async def delete_own_bots(token: str):
-    doc = await db.get_api_token(token)
-    if not doc:
-        raise HTTPException(status_code=404, detail="Invalid token")
-    await own_bots.disable(doc)
-    return {"ok": True}

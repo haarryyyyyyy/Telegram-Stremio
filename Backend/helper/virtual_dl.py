@@ -1,8 +1,9 @@
+import math
 from typing import Dict, List, Optional, Tuple
 
 from fastapi import Request
 
-from Backend.helper.custom_dl import ByteStreamer, range_plan
+from Backend.helper.custom_dl import ByteStreamer
 from Backend.logger import LOGGER
 
 
@@ -63,7 +64,10 @@ async def virtual_stream_generator(
         local_start = max(pos, part_start) - part_start
         local_end = min(end, part_end) - part_start
 
-        offset, first_part_cut, last_part_cut, part_count = range_plan(local_start, local_end, chunk_size)
+        offset = local_start - (local_start % chunk_size)
+        first_part_cut = local_start - offset
+        last_part_cut = (local_end % chunk_size) + 1
+        part_count = math.ceil(local_end / chunk_size) - math.floor(offset / chunk_size)
 
         body_gen = await streamer.prefetch_stream(
             file_id=part["file_id"],
@@ -82,12 +86,8 @@ async def virtual_stream_generator(
             message_id=part["msg_id"],
         )
 
-        #----- Close the part generator explicitly so its registry entry / work_load are released at once
-        try:
-            async for chunk in body_gen:
-                yield chunk
-        finally:
-            await body_gen.aclose()
+        async for chunk in body_gen:
+            yield chunk
 
         #----- Stop fetching further parts if the client has disconnected
         if request is not None:

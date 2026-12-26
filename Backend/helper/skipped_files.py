@@ -36,54 +36,11 @@ def build_doc(message, reason: str = None, anime: bool = None) -> dict:
     }
 
 
-async def record_skipped(message, reason: str = None) -> None:
+async def record_skipped(message) -> None:
     try:
-        await db.upsert_skipped_file(build_doc(message, reason=reason))
+        await db.upsert_skipped_file(build_doc(message))
     except Exception as e:
         LOGGER.warning(f"[Skipped] Could not record message {getattr(message, 'id', '?')}: {e}")
-
-
-#----- Upstream compatibility shims: store skip-reason records in the existing skipped_files schema
-async def ensure_skipped_indexes(tracking) -> None:
-    return None
-
-
-async def record_skip(
-    chat_id, msg_id, name: str, reason: dict, source: str = "Receiver",
-    caption: str = "", chat_title: str = "", copy_link: str = "", size: int = 0,
-) -> bool:
-    try:
-        from Backend.helper.skip_reasons import reason_text
-        bare = str(chat_id).replace("-100", "").lstrip("-")
-        if not bare or not msg_id:
-            return False
-        doc = {
-            "_id": db.skipped_id(bare, int(msg_id)),
-            "chat_id": bare,
-            "msg_id": int(msg_id),
-            "file_name": (name or "")[:500],
-            "caption": (caption or "")[:500],
-            "raw_size": int(size or 0),
-            "height": 0,
-            "anime": _is_anime_channel(bare),
-            "reason": reason_text(reason),
-            "created_at": time.time(),
-        }
-        await db.upsert_skipped_file(doc)
-        return True
-    except Exception as e:
-        LOGGER.warning(f"[Skipped] Could not record skipped message {msg_id}: {e}")
-        return False
-
-
-async def record_skipped_message(message, reason: dict, source: str = "Receiver", copy=None) -> bool:
-    try:
-        from Backend.helper.skip_reasons import reason_text
-        await record_skipped(message, reason=reason_text(reason) if reason else None)
-        return True
-    except Exception as e:
-        LOGGER.warning(f"[Skipped] Could not record skipped message: {e}")
-        return False
 
 
 #----- The original upload was deleted and only the skip-channel copy remains: point the record at the copy

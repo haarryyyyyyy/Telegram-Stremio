@@ -8,8 +8,6 @@ from Backend.config import Telegram
 from Backend.helper.passwords import hash_password
 from Backend.logger import LOGGER
 
-LOW_QUALITY_UPLOAD_MODES = ("off", "skip", "skip_notify")
-
 #----- Default values (used when nothing exists in the DB yet)
 _DEFAULTS: Dict[str, Any] = {
     "replace_mode": True,
@@ -32,7 +30,6 @@ _DEFAULTS: Dict[str, Any] = {
     "mediaflow_proxy": False,
     "mediaflow_password": "",
     "multi_tokens": [],
-    "helper_tokens": [],
     "extra_databases": [],
     "anime_channels": [],
     "manual_channels": [],
@@ -55,9 +52,6 @@ _DEFAULTS: Dict[str, Any] = {
     "fanart_shuffle": False,
     "fanart_shuffle_interval": 5,
     "fanart_low_res_poster": True,
-    "low_quality_upload_mode": "off",
-    "low_quality_auto_replace": False,
-    "low_quality_auto_replace_delete_file": False,
 }
 
 
@@ -144,20 +138,6 @@ class Settings:
     @property
     def skip_channel(self) -> str:
         return str(self._d.get("skip_channel") or "").strip()
-
-    #----- "off", "skip" (don't index CAM/TS uploads) or "skip_notify" (also message the owner)
-    @property
-    def low_quality_upload_mode(self) -> str:
-        mode = str(self._d.get("low_quality_upload_mode") or "off")
-        return mode if mode in LOW_QUALITY_UPLOAD_MODES else "off"
-
-    @property
-    def low_quality_auto_replace(self) -> bool:
-        return bool(self._d.get("low_quality_auto_replace", False))
-
-    @property
-    def low_quality_auto_replace_delete_file(self) -> bool:
-        return bool(self._d.get("low_quality_auto_replace_delete_file", False))
 
     #----- Strings
     @property
@@ -282,10 +262,6 @@ class Settings:
     @property
     def multi_tokens(self) -> List[str]:
         return list(self._d.get("multi_tokens") or [])
-
-    @property
-    def helper_tokens(self) -> List[str]:
-        return list(self._d.get("helper_tokens") or [])
 
     @property
     def extra_databases(self) -> List[str]:
@@ -425,10 +401,6 @@ class SettingsManager:
             except Exception as exc:
                 LOGGER.error(f"SettingsManager reinit multi_tokens: {exc}")
                 results["multi_tokens"] = f"error: {exc}"
-
-        if (old.get("helper_tokens") or []) != (new.get("helper_tokens") or []):
-            from Backend.helper.own_bots import reload_helpers
-            results["helper_tokens"] = f"{await reload_helpers()} helper bot(s) active"
 
         #----- Auth channels changed
         old_channels = old.get("auth_channels") or []

@@ -7,12 +7,9 @@ from fastapi.templating import Jinja2Templates
 
 from Backend import StartTime, __version__, db
 from Backend.helper import login_guard
-from Backend.fastapi.security.credentials import (
-    CHANGE_PASSWORD_URL, get_current_user, is_authenticated, require_auth, revoke_session, uses_default_password, verify_credentials,
-)
+from Backend.fastapi.security.credentials import get_current_user, is_authenticated, require_auth, revoke_session, verify_credentials
 from Backend.fastapi.themes import get_all_themes, get_theme, theme_key
 from Backend.helper.analytics import get_activity_overview
-from Backend.helper.low_quality import detect_low_quality
 from Backend.helper.custom_dl import ACTIVE_STREAMS, RECENT_STREAMS
 from Backend.helper.metadata import resolve_cover_url
 from Backend.helper.pyro import get_readable_time
@@ -22,7 +19,6 @@ from Backend.pyrofork.bot import StreamBot, multi_clients, work_loads_summary
 
 templates = Jinja2Templates(directory="Backend/fastapi/templates")
 templates.env.globals["cover_url"] = resolve_cover_url
-templates.env.globals["low_quality_label"] = detect_low_quality
 
 
 #----- Shared template context (request, theme metadata) for every page
@@ -65,7 +61,7 @@ async def login_post(request: Request, username: str = Form(...), password: str 
         request.session["authenticated"] = True
         request.session["username"] = username
         request.session["sid"] = secrets.token_urlsafe(16)
-        return RedirectResponse(url=CHANGE_PASSWORD_URL if uses_default_password() else "/", status_code=302)
+        return RedirectResponse(url="/", status_code=302)
     login_guard.record_failure(ip)
     ctx["error"] = "Invalid credentials"
     return templates.TemplateResponse("login.html", ctx)
@@ -170,12 +166,11 @@ async def dashboard_page(request: Request, _: bool = Depends(require_auth)):
 
 
 #----- Media management shell (movie/tv)
-async def media_management_page(request: Request, media_type: str = "movie", custom: bool = False, _: bool = Depends(require_auth), review: bool = False):
+async def media_management_page(request: Request, media_type: str = "movie", custom: bool = False, _: bool = Depends(require_auth)):
     ctx = _base_context(request)
     ctx["current_user"] = get_current_user(request)
     ctx["media_type"] = media_type
     ctx["custom"] = custom
-    ctx["review"] = review
     return templates.TemplateResponse("media_management.html", ctx)
 
 
@@ -185,8 +180,6 @@ async def edit_media_page(request: Request, tmdb_id: int, db_index: int, media_t
         media_details = await db.get_document(media_type, tmdb_id, db_index)
         if not media_details:
             raise HTTPException(status_code=404, detail="Media not found")
-    except HTTPException:
-        raise
     except Exception as e:
         raise HTTPException(status_code=500, detail=str(e))
 
@@ -232,14 +225,6 @@ async def tools_page(request: Request, _: bool = Depends(require_auth)):
     return templates.TemplateResponse("tools.html", ctx)
 
 
-#----- Skipped files shell (data comes from /api/admin/skipped)
-async def skipped_files_page(request: Request, _: bool = Depends(require_auth)):
-    ctx = _base_context(request)
-    ctx["current_user"] = get_current_user(request)
-    ctx["skip_channel_set"] = bool(SettingsManager.current().skip_channel)
-    return templates.TemplateResponse("skipped_files.html", ctx)
-
-
 #----- Settings page with current config and database list
 async def settings_page(request: Request, _: bool = Depends(require_auth)):
     settings = SettingsManager.current().to_dict()
@@ -259,6 +244,5 @@ async def settings_page(request: Request, _: bool = Depends(require_auth)):
         "current_user": get_current_user(request),
         "settings": settings,
         "formatter_presets": PRESETS,
-        "must_change_password": uses_default_password(),
     })
     return templates.TemplateResponse("settings.html", ctx)

@@ -49,7 +49,7 @@ async def test_metadata_uses_a_remembered_id(monkeypatch):
     async def lookup(title, year, media_type):
         return "tt6889474" if (title, media_type) == ("Gruham", "movie") else None
 
-    async def resolve_movie(title, enc, year=None, quality=None, default_id=None, hints=None):
+    async def resolve_movie(title, enc, year=None, quality=None, default_id=None):
         seen["default_id"] = default_id
         return {"title": "Aval", "media_type": "movie", "quality": quality}
 
