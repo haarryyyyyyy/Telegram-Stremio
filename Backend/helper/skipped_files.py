@@ -1,221 +1,193 @@
-import re
-from datetime import datetime, timezone
+"""Files that could not be indexed: record them, let the dashboard fix and retry them."""
+import asyncio
+import time
 
-from bson import ObjectId
-
-import Backend
-from Backend.helper.skip_reasons import REASONS, make_reason
+from Backend import db
+from Backend.helper.encrypt import encode_string
+from Backend.helper.manual_add import quality_hint
+from Backend.helper.metadata import caption_with_links, extract_default_id, metadata
+from Backend.helper.metadata.entry import _is_anime_channel
+from Backend.helper import title_aliases
+from Backend.helper.metadata.parse import analyze_metadata_failure, parse_media_name
+from Backend.helper.pyro import apply_video_thumb_to_metadata, clean_filename, finalize_media_name, get_readable_file_size
+from Backend.helper.settings_manager import SettingsManager
 from Backend.logger import LOGGER
 
-COLLECTION = "skipped_files"
-TTL_DAYS = 30
-MAX_PER_PAGE = 100
+import_state = {"running": False, "scanned": 0, "found": 0, "added": 0, "error": ""}
 
 
-def _collection():
-    dbs = getattr(Backend.db, "dbs", None) or {}
-    tracking = dbs.get("tracking")
-    return tracking[COLLECTION] if tracking is not None else None
+#----- Plain dict describing a message the indexer gave up on (no I/O, easy to test)
+def build_doc(message, reason: str = None, anime: bool = None) -> dict:
+    media = getattr(message, "video", None) or getattr(message, "document", None)
+    chat_id = str(message.chat.id).replace("-100", "")
+    file_name = getattr(media, "file_name", None) or ""
+    caption = getattr(message, "caption", None) or ""
+    return {
+        "_id": db.skipped_id(chat_id, message.id),
+        "chat_id": chat_id,
+        "msg_id": message.id,
+        "file_name": file_name,
+        "caption": caption,
+        "raw_size": getattr(media, "file_size", 0) or 0,
+        "height": getattr(media, "height", 0) or 0,
+        "anime": _is_anime_channel(chat_id) if anime is None else anime,
+        "reason": reason or analyze_metadata_failure(clean_filename(caption or file_name), has_quality=bool(quality_hint(message))),
+        "created_at": time.time(),
+    }
 
 
-#----- Bare channel id (no -100 prefix) as an int, or None
-def _bare_chat_id(chat_id):
+async def record_skipped(message, reason: str = None) -> None:
     try:
-        return int(str(chat_id).replace("-100", "", 1).lstrip("-"))
-    except (TypeError, ValueError):
-        return None
+        await db.upsert_skipped_file(build_doc(message, reason=reason))
+    except Exception as e:
+        LOGGER.warning(f"[Skipped] Could not record message {getattr(message, 'id', '?')}: {e}")
 
 
-#----- Private-channel post link: https://t.me/c/<id without -100>/<msg>
-def telegram_link(chat_id, msg_id) -> str:
-    bare = _bare_chat_id(chat_id)
-    return f"https://t.me/c/{bare}/{msg_id}" if bare and msg_id else ""
-
-
-def _as_object_id(value):
-    try:
-        return ObjectId(str(value))
-    except Exception:
-        return None
-
-
-#----- TTL (30 days) and one entry per original message; idempotent
+#----- Upstream compatibility shims: store skip-reason records in the existing skipped_files schema
 async def ensure_skipped_indexes(tracking) -> None:
-    coll = tracking[COLLECTION]
-    await coll.create_index([("created_at", 1)], expireAfterSeconds=TTL_DAYS * 86400)
-    await coll.create_index([("chat_id", 1), ("msg_id", 1)], unique=True)
-    await coll.create_index([("reason_code", 1)])
+    return None
 
 
-#----- Upsert one skipped file; a re-skip of the same message updates reason/time and counts attempts.
-#----- Never raises: recording must not break ingestion.
 async def record_skip(
     chat_id, msg_id, name: str, reason: dict, source: str = "Receiver",
     caption: str = "", chat_title: str = "", copy_link: str = "", size: int = 0,
 ) -> bool:
     try:
-        coll = _collection()
-        bare = _bare_chat_id(chat_id)
-        if coll is None or not bare or not msg_id:
+        from Backend.helper.skip_reasons import reason_text
+        bare = str(chat_id).replace("-100", "").lstrip("-")
+        if not bare or not msg_id:
             return False
-        reason = make_reason((reason or {}).get("code"), (reason or {}).get("detail", ""))
-        now = datetime.now(timezone.utc)
-        fields = {
-            "name": (name or "")[:500],
-            "caption": (caption or "")[:500],
-            "reason_code": reason["code"],
-            "reason_label": reason["label"],
-            "detail": reason["detail"],
+        doc = {
+            "_id": db.skipped_id(bare, int(msg_id)),
             "chat_id": bare,
-            "chat_title": (chat_title or "")[:200],
             "msg_id": int(msg_id),
-            "link": telegram_link(bare, msg_id),
-            "size": int(size or 0),
-            "source": source,
-            "created_at": now,
+            "file_name": (name or "")[:500],
+            "caption": (caption or "")[:500],
+            "raw_size": int(size or 0),
+            "height": 0,
+            "anime": _is_anime_channel(bare),
+            "reason": reason_text(reason),
+            "created_at": time.time(),
         }
-        if copy_link:
-            fields["copy_link"] = copy_link
-        await coll.update_one(
-            {"chat_id": bare, "msg_id": int(msg_id)},
-            {"$set": fields, "$inc": {"attempts": 1}, "$setOnInsert": {"first_seen": now}},
-            upsert=True,
-        )
+        await db.upsert_skipped_file(doc)
         return True
     except Exception as e:
         LOGGER.warning(f"[Skipped] Could not record skipped message {msg_id}: {e}")
         return False
 
 
-#----- Record from a Telegram message (and its skip-channel copy, if any)
 async def record_skipped_message(message, reason: dict, source: str = "Receiver", copy=None) -> bool:
     try:
-        chat = getattr(message, "chat", None)
-        media = getattr(message, "video", None) or getattr(message, "document", None)
-        file_name = getattr(media, "file_name", None) or ""
-        caption = ((getattr(message, "caption", None) or "").strip().splitlines() or [""])[0]
-        copy_link = ""
-        if copy is not None and getattr(copy, "id", None):
-            copy_link = telegram_link(getattr(getattr(copy, "chat", None), "id", None), copy.id)
-        return await record_skip(
-            getattr(chat, "id", None), getattr(message, "id", None),
-            name=file_name or caption or f"message {getattr(message, 'id', '')}",
-            caption=caption if caption != file_name else "",
-            reason=reason, source=source,
-            chat_title=getattr(chat, "title", None) or "",
-            copy_link=copy_link,
-            size=getattr(media, "file_size", 0) or 0,
-        )
+        from Backend.helper.skip_reasons import reason_text
+        await record_skipped(message, reason=reason_text(reason) if reason else None)
+        return True
     except Exception as e:
         LOGGER.warning(f"[Skipped] Could not record skipped message: {e}")
         return False
 
 
-def _public(doc: dict) -> dict:
-    out = {k: v for k, v in doc.items() if k != "_id"}
-    out["id"] = str(doc["_id"])
-    for key in ("created_at", "first_seen"):
-        value = out.get(key)
-        if isinstance(value, datetime):
-            if value.tzinfo is None:
-                value = value.replace(tzinfo=timezone.utc)
-            out[key] = value.isoformat()
-    return out
-
-
-#----- Newest first, optional reason filter + text search; counts per reason (search-filtered)
-async def list_skipped(page: int = 1, per_page: int = 50, reason: str = "", q: str = "") -> dict:
-    coll = _collection()
-    empty = {"items": [], "total": 0, "page": 1, "per_page": per_page, "counts": {}, "all": 0, "reasons": REASONS}
-    if coll is None:
-        return empty
-    page = max(1, int(page or 1))
-    per_page = min(MAX_PER_PAGE, max(1, int(per_page or 50)))
-
-    base: dict = {}
-    q = (q or "").strip()[:200]
-    if q:
-        rx = {"$regex": re.escape(q), "$options": "i"}
-        base["$or"] = [{"name": rx}, {"caption": rx}, {"detail": rx}, {"chat_title": rx}]
-
-    counts = {}
-    async for row in coll.aggregate([{"$match": base}, {"$group": {"_id": "$reason_code", "n": {"$sum": 1}}}]):
-        counts[row["_id"] or "unknown"] = row["n"]
-
-    query = dict(base)
-    if reason:
-        query["reason_code"] = reason
-    total = await coll.count_documents(query)
-    cursor = coll.find(query).sort([("created_at", -1), ("_id", -1)]).skip((page - 1) * per_page).limit(per_page)
-    items = [_public(doc) async for doc in cursor]
-    return {
-        "items": items, "total": total, "page": page, "per_page": per_page,
-        "counts": counts, "all": sum(counts.values()), "reasons": REASONS,
-    }
-
-
-async def get_skipped(entry_id) -> dict | None:
-    coll, oid = _collection(), _as_object_id(entry_id)
-    if coll is None or oid is None:
-        return None
-    return await coll.find_one({"_id": oid})
-
-
-async def delete_skipped(ids) -> int:
-    coll = _collection()
-    oids = [o for o in (_as_object_id(i) for i in (ids or [])) if o is not None]
-    if coll is None or not oids:
-        return 0
-    result = await coll.delete_many({"_id": {"$in": oids}})
-    return result.deleted_count
-
-
-async def clear_skipped() -> int:
-    coll = _collection()
-    if coll is None:
-        return 0
-    result = await coll.delete_many({})
-    return result.deleted_count
-
-
-#----- Store a new failure reason on an entry after a retry / fix attempt
-async def update_skipped_reason(entry_id, reason: dict) -> None:
-    coll, oid = _collection(), _as_object_id(entry_id)
-    if coll is None or oid is None:
-        return
-    reason = make_reason(reason.get("code"), reason.get("detail", ""))
-    await coll.update_one({"_id": oid}, {
-        "$set": {
-            "reason_code": reason["code"], "reason_label": reason["label"], "detail": reason["detail"],
-            "created_at": datetime.now(timezone.utc),
-        },
-        "$inc": {"attempts": 1},
-    })
-
-
-#----- Re-run the original message through the receiver path (optionally with a forced id / episode).
-#----- Success removes the entry; a metadata failure updates its reason.
-async def retry_skipped(client, entry_id, override_id: str | None = None, force_episode: tuple | None = None) -> dict:
-    entry = await get_skipped(entry_id)
-    if not entry:
-        return {"ok": False, "status": 404, "error": "That skipped file is no longer listed."}
-    if client is None:
-        return {"ok": False, "status": 503, "error": "No Telegram client is connected yet."}
-
+#----- The original upload was deleted and only the skip-channel copy remains: point the record at the copy
+async def retarget_to_copy(original, copied) -> None:
     try:
-        message = await client.get_messages(int(f"-100{entry['chat_id']}"), int(entry["msg_id"]))
+        old = db.skipped_id(str(original.chat.id).replace("-100", ""), original.id)
+        old_doc = await db.get_skipped_file(old) or {}
+        doc = build_doc(copied, reason=old_doc.get("reason"), anime=old_doc.get("anime"))
+        doc["caption"] = doc["caption"] or old_doc.get("caption", "")
+        await db.upsert_skipped_file(doc)
+        await db.delete_skipped_file(old)
     except Exception as e:
-        return {"ok": False, "status": 502, "error": f"Could not read the original message: {e}"}
-    if not message or getattr(message, "empty", False) or not (getattr(message, "video", None) or getattr(message, "document", None)):
-        return {"ok": False, "status": 404,
-                "error": "The original message no longer exists. Forward the copy from the skip channel to a library channel instead."}
+        LOGGER.warning(f"[Skipped] Could not retarget record to the skip-channel copy: {e}")
 
-    from Backend.pyrofork.plugins.receiver import reingest_message
-    result = await reingest_message(client, message, override_id=override_id, force_episode=force_episode)
-    if result.get("ok"):
-        await delete_skipped([entry_id])
-        return {"ok": True, "title": result.get("title") or "", "media_type": result.get("media_type") or ""}
 
-    reason = result.get("reason") or make_reason()
-    await update_skipped_reason(entry_id, reason)
-    return {"ok": False, "status": 200, "reason": make_reason(reason.get("code"), reason.get("detail", ""))}
+#----- Re-run indexing for one skipped file, optionally with an IMDb/TMDB id, title or season from the admin.
+#----- A typed title replaces the whole file name, so it should include season/episode for series.
+#----- Returns {"ok": bool, "message": str}; on failure the stored reason is refreshed.
+async def retry_skipped(client, skipped_id: str, id_override: str = None, title: str = None, season: int = None) -> dict:
+    doc = await db.get_skipped_file(skipped_id)
+    if not doc:
+        return {"ok": False, "message": "Not found."}
+
+    channel = int(doc["chat_id"])
+    message = await client.get_messages(int(f"-100{channel}"), int(doc["msg_id"]))
+    media = (getattr(message, "video", None) or getattr(message, "document", None)) if message else None
+    if not media or getattr(message, "empty", False):
+        await db.set_skipped_file(skipped_id, status="missing", reason="The message no longer exists or has no file.")
+        return {"ok": False, "message": "The Telegram message is gone."}
+
+    original = message.caption or media.file_name or ""
+    source = (title or "").strip() or original
+    override = (id_override or "").strip() or extract_default_id(caption_with_links(message))
+
+    #----- Quality: real video height, else whichever of file name / caption has one, else a plain "HD" label
+    fallback_quality = quality_hint(message) or "HD"
+
+    info = await metadata(
+        clean_filename(source), channel, message.id,
+        override_id=override or None,
+        season_hint=season,
+        fallback_quality=fallback_quality,
+        force_anime=bool(doc.get("anime")),
+    )
+    if info is None:
+        reason = analyze_metadata_failure(clean_filename(source), has_quality=True)
+        await db.set_skipped_file(skipped_id, reason=reason, attempts=(doc.get("attempts") or 0) + 1)
+        return {"ok": False, "message": reason}
+
+    encoded = info.get("encoded_string") or await encode_string({"chat_id": channel, "msg_id": message.id})
+    await apply_video_thumb_to_metadata(info, message, encoded, client)
+    name = finalize_media_name(source, bool(info.get("group_key")))
+    done = await db.insert_media(
+        info, channel=channel, msg_id=message.id,
+        size=get_readable_file_size(media.file_size), raw_size=media.file_size, name=name,
+    )
+    if not done:
+        return {"ok": False, "message": "The database rejected the entry (validation or duplicate)."}
+
+    #----- The admin's fix teaches the indexer: next time this file-name title goes straight to the same ID
+    if (id_override or "").strip() or (title or "").strip():
+        named = parse_media_name(clean_filename(original))
+        await title_aliases.remember(named.get("title"), named.get("year"), info.get("media_type"),
+                                     info.get("imdb_id"), info.get("tmdb_id"))
+
+    try:  # same follow-ups as a fresh upload
+        from Backend.helper.auto_catalog import start_single_media_catalog_sync
+        start_single_media_catalog_sync(db, tmdb_id=info.get("tmdb_id"), media_type=info.get("media_type"))
+    except Exception as e:
+        LOGGER.warning(f"[Skipped] Catalog sync after retry failed: {e}")
+    return {"ok": True, "message": f"Indexed as {info.get('title') or name}."}
+
+
+#----- Pull files already sitting in the skip channel into the list (they were skipped before this feature existed)
+async def import_skip_channel(client, batch: int = 200, stop_after_empty: int = 5) -> None:
+    st = import_state
+    st.update(running=True, scanned=0, found=0, added=0, error="")
+    try:
+        skip = SettingsManager.current().skip_channel
+        if not skip:
+            st["error"] = "No skip channel is set in Settings."
+            return
+        chat = int(skip) if str(skip).lstrip("-").isdigit() else skip
+        first, empty_run = 1, 0
+        while empty_run < stop_after_empty:
+            msgs = await client.get_messages(chat, list(range(first, first + batch)))
+            real = [m for m in msgs if not getattr(m, "empty", False)]
+            empty_run = 0 if real else empty_run + 1
+            for m in real:
+                if not (getattr(m, "video", None) or getattr(m, "document", None)):
+                    continue
+                st["found"] += 1
+                channel_int = int(str(m.chat.id).replace("-100", ""))
+                if await db.stream_exists(channel_int, m.id):
+                    continue            # already indexed (retried earlier)
+                if await db.get_skipped_file(db.skipped_id(channel_int, m.id)):
+                    continue
+                await db.upsert_skipped_file(build_doc(m))
+                st["added"] += 1
+            st["scanned"] += batch
+            first += batch
+            await asyncio.sleep(0.5)
+    except Exception as e:
+        LOGGER.warning(f"[Skipped] Import from skip channel failed: {e}")
+        st["error"] = str(e)
+    finally:
+        st["running"] = False

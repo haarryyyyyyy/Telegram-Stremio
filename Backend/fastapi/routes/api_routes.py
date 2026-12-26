@@ -1,5 +1,6 @@
 import asyncio
 import logging
+import pytz
 import json
 import os
 import random
@@ -48,7 +49,10 @@ from Backend.helper.scan_manager import dbcheck_manager, duplicate_manager, low_
 from Backend.helper.match_review import language_fix_job, mark_manual, mark_review_ok, wrong_match_scan
 from Backend.helper.session_auth import get_session_status, logout, start_login, submit_code, submit_password
 from Backend.helper.settings_manager import LOW_QUALITY_UPLOAD_MODES, SettingsManager
+from Backend.helper import task_manager
+from Backend.helper.task_manager import delete_messages_batch
 from Backend.helper import skipped_files
+from Backend.helper.skipped_files import import_skip_channel, import_state, retry_skipped
 from Backend.fastapi.security import tokens as token_cache
 from Backend.helper.split_files import strip_part_suffix
 from Backend.helper.subtitles import (
@@ -2389,59 +2393,171 @@ async def restart_app_api() -> dict:
     return {"status": "success", "message": "Restart initiated — the server will be back shortly."}
 
 
-#----- Skipped files: list with reason filter / search and counts per reason
-async def list_skipped_api(page: int = 1, per_page: int = 50, reason: str = "", q: str = "") -> dict:
-    data = await skipped_files.list_skipped(page=page, per_page=per_page, reason=reason, q=q)
-    return {"status": "success", **data}
+# ─────────────────────────────────────────────────────────────────────────────
+# Skipped files (could not be indexed)
+# ─────────────────────────────────────────────────────────────────────────────
+
+_skipped_retry_all = {"running": False, "done": 0, "ok": 0, "total": 0}
+_skipped_remove_all = {"running": False, "records": 0, "messages": 0, "kept": 0, "failed": 0, "error": ""}
 
 
-async def delete_skipped_api(entry_id: str) -> dict:
-    if not await skipped_files.delete_skipped([entry_id]):
-        raise HTTPException(status_code=404, detail="That skipped file is no longer listed.")
-    return {"status": "success", "deleted": 1}
+async def list_skipped_api(status: str = "pending", page: int = 1, per_page: int = 50) -> dict:
+    per_page = min(max(per_page, 1), 200)
+    data = await db.list_skipped_files(status=None if status in ("", "all") else status, page=max(page, 1), per_page=per_page)
+    items = [{
+        "id": d["_id"], "chat_id": d.get("chat_id"), "msg_id": d.get("msg_id"),
+        "file_name": d.get("file_name") or "", "caption": d.get("caption") or "",
+        "size": get_readable_file_size(d.get("raw_size") or 0),
+        "reason": d.get("reason") or "", "status": d.get("status", "pending"),
+        "attempts": d.get("attempts", 0), "created_at": d.get("created_at"),
+    } for d in data["items"]]
+    return {"total": data["total"], "page": page, "per_page": per_page, "items": items,
+            "retry_all": dict(_skipped_retry_all), "import": dict(import_state), "remove_all": dict(_skipped_remove_all)}
 
 
-async def bulk_delete_skipped_api(payload: dict | None = None) -> dict:
-    ids = (payload or {}).get("ids")
-    if not isinstance(ids, list) or not ids:
-        raise HTTPException(status_code=400, detail="Provide 'ids'.")
-    return {"status": "success", "deleted": await skipped_files.delete_skipped([str(i) for i in ids[:1000]])}
+async def retry_skipped_api(skipped_id: str, payload: dict) -> dict:
+    client = _scan_client()
+    if client is None:
+        raise HTTPException(status_code=503, detail="Bot is not ready.")
+    season = payload.get("season")
+    try:
+        season = int(season) if season not in (None, "") else None
+    except (TypeError, ValueError):
+        raise HTTPException(status_code=400, detail="Season must be a number.")
+    return await retry_skipped(
+        client, skipped_id,
+        id_override=str(payload.get("id") or ""), title=str(payload.get("title") or ""), season=season,
+    )
 
 
-async def clear_skipped_api() -> dict:
-    return {"status": "success", "deleted": await skipped_files.clear_skipped()}
+async def ignore_skipped_api(skipped_id: str, payload: dict) -> dict:
+    ignored = bool(payload.get("ignored", True))
+    if not await db.set_skipped_file(skipped_id, status="ignored" if ignored else "pending"):
+        raise HTTPException(status_code=404, detail="Not found.")
+    return {"status": "success"}
 
 
-def _skipped_result(result: dict) -> dict:
-    if result.get("ok"):
-        return {"status": "success", "title": result.get("title"), "media_type": result.get("media_type")}
-    if result.get("error"):
-        raise HTTPException(status_code=result.get("status") or 400, detail=result["error"])
-    return {"status": "failed", "reason": result.get("reason")}
+async def delete_skipped_api(skipped_id: str) -> dict:
+    if not await db.delete_skipped_file(skipped_id):
+        raise HTTPException(status_code=404, detail="Not found.")
+    return {"status": "success"}
 
 
-#----- Run the original message through the upload path again
-async def retry_skipped_api(entry_id: str) -> dict:
-    return _skipped_result(await skipped_files.retry_skipped(_scan_client(), entry_id))
+#----- Retry every pending skipped file one by one (gentle on Telegram and the metadata APIs)
+async def retry_all_skipped_api() -> dict:
+    st = _skipped_retry_all
+    if st["running"]:
+        return {"status": "running", **st}
+    client = _scan_client()
+    if client is None:
+        raise HTTPException(status_code=503, detail="Bot is not ready.")
+    ids = [d["_id"] for d in (await db.list_skipped_files("pending", 1, 5000))["items"]]
+    st.update(running=True, done=0, ok=0, total=len(ids))
 
-
-#----- Index the original message under an IMDb (tt...) or TMDB id, optionally as a given episode
-async def fix_skipped_api(entry_id: str, payload: dict | None = None) -> dict:
-    payload = payload or {}
-    raw = str(payload.get("id") or "").strip()
-    default_id = extract_default_id(raw) or (raw if raw.isdigit() and int(raw) > 0 else None)
-    if not default_id:
-        raise HTTPException(status_code=400, detail="Enter an IMDb id (tt1234567), a TMDB id, or an IMDb/TMDB link.")
-
-    force_episode = None
-    season, episode = payload.get("season"), payload.get("episode")
-    if season not in (None, "") or episode not in (None, ""):
+    async def _run():
         try:
-            force_episode = (int(season), int(episode))
-        except (TypeError, ValueError):
-            raise HTTPException(status_code=400, detail="Season and episode must both be numbers.")
-        if force_episode[0] < 0 or force_episode[1] < 1:
-            raise HTTPException(status_code=400, detail="Season must be 0 or more and episode 1 or more.")
+            for sid in ids:
+                try:
+                    if (await retry_skipped(client, sid)).get("ok"):
+                        st["ok"] += 1
+                except Exception as e:
+                    LOGGER.warning(f"[Skipped] retry-all failed for {sid}: {e}")
+                st["done"] += 1
+                await asyncio.sleep(1)
+        finally:
+            st["running"] = False
 
-    result = await skipped_files.retry_skipped(_scan_client(), entry_id, override_id=default_id, force_episode=force_episode)
-    return _skipped_result(result)
+    asyncio.create_task(_run())
+    return {"status": "started", **st}
+
+
+#----- Add files already sitting in the skip channel to the list (runs in the background)
+async def import_skipped_api() -> dict:
+    if import_state["running"]:
+        return {"status": "running", **import_state}
+    client = _scan_client()
+    if client is None:
+        raise HTTPException(status_code=503, detail="Bot is not ready.")
+    asyncio.create_task(import_skip_channel(client))
+    return {"status": "started", **import_state}
+
+
+#----- Remove every skipped record and delete the skip-channel copies from Telegram.
+#----- Only messages inside the skip channel are deleted; a file still in a library channel is never touched.
+UNDELETABLE_REASON = ("Ignored: Telegram does not let bots delete messages older than 48 hours. Set "
+                      "USER_SESSION_STRING (an admin account of the skip channel) to delete it, or delete it by hand.")
+
+
+async def _remove_all_skipped_run(status: str = None) -> dict:
+    skip = str(SettingsManager.current().skip_channel or "").replace("-100", "").strip()
+    docs = (await db.list_skipped_files(status, 1, 100000))["items"]
+    in_skip = [int(d["msg_id"]) for d in docs if skip and str(d.get("chat_id")) == skip]
+    failed = set(await delete_messages_batch(int(f"-100{skip}"), in_skip) or []) if in_skip else set()
+    undeletable = [d["_id"] for d in docs if skip and str(d.get("chat_id")) == skip and int(d["msg_id"]) in failed]
+    gone = [d["_id"] for d in docs if d["_id"] not in set(undeletable)]
+    records = await db.delete_skipped_files(gone)
+    #----- Telegram never lets bots delete messages older than 48 hours, whatever their admin rights.
+    #----- Those are marked ignored, so they leave the list and the next import does not bring them back.
+    await db.ignore_skipped_files(undeletable, UNDELETABLE_REASON)
+    return {"records": records, "messages": len(in_skip) - len(failed), "kept": len(docs) - len(in_skip),
+            "failed": len(failed),
+            "error": f"{task_manager.last_delete_error}. Bot rights in the skip channel: "
+                     f"{await task_manager.delete_rights_report(int(f'-100{skip}'))}" if failed else ""}
+
+
+async def remove_all_skipped_api(status: str = None) -> dict:
+    st = _skipped_remove_all
+    if st["running"]:
+        return {"status": "running", **st}
+    st.update(running=True, records=0, messages=0, kept=0, failed=0, error="")
+
+    async def _run():
+        try:
+            st.update(await _remove_all_skipped_run(status))
+        except Exception as e:
+            LOGGER.error(f"[Skipped] Remove all failed: {e}")
+        finally:
+            st["running"] = False
+
+    asyncio.create_task(_run())
+    return {"status": "started", **st}
+
+
+#----- Nightly retry of skipped files: providers add titles over time, so yesterday's misses may match today.
+#----- One file per second at 3 AM IST keeps it light on the 1 GB host and on the metadata APIs.
+NIGHTLY_RETRY_HOUR = 3
+IST = pytz.timezone("Asia/Kolkata")
+
+
+def seconds_until_hour(hour: int, now: datetime) -> float:
+    target = now.replace(hour=hour, minute=0, second=0, microsecond=0)
+    if target <= now:
+        target += timedelta(days=1)
+    return (target - now).total_seconds()
+
+
+async def run_nightly_retry_once() -> None:
+    if _skipped_retry_all["running"]:
+        return
+    try:
+        result = await retry_all_skipped_api()
+        LOGGER.info(f"[Skipped] Nightly retry {result.get('status')}: {result.get('total', 0)} file(s)")
+    except Exception as e:
+        LOGGER.warning(f"[Skipped] Nightly retry could not start: {e}")
+
+
+async def nightly_retry_skipped() -> None:
+    while True:
+        await asyncio.sleep(seconds_until_hour(NIGHTLY_RETRY_HOUR, datetime.now(IST)))
+        await run_nightly_retry_once()
+
+
+#----- Hide every pending skipped file. Ignored files stay out of Pending, nightly retries and future imports.
+async def ignore_all_skipped_api() -> dict:
+    count = await db.ignore_all_pending_skipped("Ignored with Ignore all.")
+    return {"status": "success", "ignored": count}
+
+
+#----- Ignored tab: delete those files' messages from the skip channel and drop them from the list
+async def delete_ignored_skipped_api() -> dict:
+    return await remove_all_skipped_api("ignored")
